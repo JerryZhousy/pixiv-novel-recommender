@@ -1,0 +1,959 @@
+"""本地冒烟测试：不访问 Pixiv API，用合成数据验证 db → train → recommend 全流程，
+重点验证标签屏蔽与去重。运行：python tests_smoke.py
+"""
+import json
+import random
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+from core import db, settings
+
+PASS_MARK = "✅"
+
+
+def fake_novel(nid, tags, uid, uname="作者", text_length=3000,
+               total_bookmarks=100, total_view=500, series=False,
+               create_date="2025-06-01T00:00:00+09:00", bookmarked=False):
+    return {
+        "id": nid,
+        "title": f"测试小说{nid}",
+        "caption": "简介",
+        "user": {"id": uid, "name": uname},
+        "tags": [{"name": t} for t in tags],
+        "text_length": text_length,
+        "total_bookmarks": total_bookmarks,
+        "total_view": total_view,
+        "series": {"id": 9, "title": "某系列"} if series else None,
+        "create_date": create_date,
+        "is_bookmarked": bookmarked,
+    }
+
+
+def _month_date(i, start_year=2025, start_month=7):
+    """生成跨越 14 个月的发布日期，让时间切分评估有真实的混合分布。"""
+    m = start_month + (i % 14)
+    y = start_year + (m - 1) // 12
+    mm = (m - 1) % 12 + 1
+    return f"{y}-{mm:02d}-15T00:00:00+09:00"
+
+
+def build_dataset(tmp):
+    """收藏 = 奇幻/战斗系标签；负样本 = 校园/日常系标签。类间可分，期望 AUC 很高。
+    两类样本的发布日期都跨 14 个月混合分布，供时间切分评估使用。"""
+    conn = db.connect(tmp / "pixiv.db")
+    rng = random.Random(7)
+    pos_tags = ["奇幻", "战斗", "冒险", "魔法", "异世界"]
+    neg_tags = ["校园", "日常", "恋爱", "社团", "青春"]
+    for i in range(60):
+        tags = rng.sample(pos_tags, k=3) + (["R-18"] if i % 10 == 0 else [])
+        db.upsert_novel(conn, fake_novel(10000 + i, tags, uid=101 + i % 2,
+                                         uname="收藏作者A" if i % 2 else "收藏作者B",
+                                         create_date=_month_date(i)),
+                        label=1, label_source="bookmark_public")
+    for i in range(40):
+        db.upsert_novel(conn, fake_novel(20000 + i, rng.sample(neg_tags, k=3), uid=201 + i % 3,
+                                         create_date=_month_date(i)),
+                        label=0, label_source="recommended_unbookmarked")
+    conn.commit()
+    return conn
+
+
+def main():
+    tmp = Path(tempfile.mkdtemp(prefix="pnr_smoke_"))
+    try:
+        from copy import deepcopy
+        cfg = deepcopy(settings.DEFAULTS)
+        cfg["output"]["report_path"] = str(tmp / "report.html")
+        cfg["output"]["open_browser"] = False
+        cfg["recommend"]["blocked_tags"] = ["R-18"]
+        cfg["recommend"]["pages"] = 1
+        old_dd = settings.DATA_DIR
+        settings.DATA_DIR = tmp  # 全程隔离：任何默认路径读写都落在临时目录
+
+        db_path = tmp / "pixiv.db"
+        model_path = tmp / "model.joblib"
+
+        # ---- 1. 数据入库 ----
+        conn = build_dataset(tmp)
+        c = db.counts(conn)
+        assert c["pos"] == 60 and c["neg"] == 40, f"入库计数错误: {c}"
+        print(f"{PASS_MARK} 数据入库：正 {c['pos']} / 负 {c['neg']}")
+
+        # ---- 2. 训练（时间切分 + 随机CV + 元数据基线）----
+        import train
+        meta = train.main(cfg, db_path=db_path, model_path=model_path)
+        assert model_path.exists(), "模型文件未生成"
+        assert meta["cv_auc"] is not None and meta["cv_auc"] > 0.9, \
+            f"AUC 异常偏低: {meta['cv_auc']}"
+        assert meta["temporal_auc"] is not None, "时间切分评估未执行"
+        assert meta["baseline_auc"] is not None, "元数据基线未执行"
+        print(f"{PASS_MARK} 训练完成：随机CV AUC={meta['cv_auc']:.3f} ｜ "
+              f"时间切分 AUC={meta['temporal_auc']:.3f} ｜ 元数据基线={meta['baseline_auc']:.3f}")
+
+        # train 输出前几名 → 订阅源文件
+        tt = json.loads((tmp / "train_top_tags.json").read_text(encoding="utf-8"))
+        assert tt["tags"], "train 未输出订阅标签"
+        # 口味画像（口味塔）标签前 N 名：只允许出现标签特征（作者/系列等其他特征不能漏进来）
+        tag_vocab = {"奇幻", "战斗", "冒险", "魔法", "异世界", "R-18",
+                     "校园", "日常", "恋爱", "社团", "青春"}
+        assert tt.get("taste_tags"), "train 未输出口味画像（口味塔）标签"
+        assert set(tt["taste_tags"]) <= tag_vocab, \
+            f"口味画像订阅源混入了作者/系列等非标签特征: {tt['taste_tags']}"
+        print(f"{PASS_MARK} train 输出订阅源：{tt['tags']} ｜ 口味画像标签前 N 名：{tt['taste_tags']}")
+
+        # ---- 2.5 标注规则（采集与推荐共用）：分类/老化转正/样本权重 ----
+        import collect_data
+        from datetime import datetime, timezone
+        now_iso = datetime.now(timezone.utc).isoformat()
+        old_n = fake_novel(40001, ["奇幻"], 101, create_date="2024-01-01T00:00:00+09:00")
+        recent_n = fake_novel(40002, ["奇幻"], 101, create_date=now_iso)
+        bm_n = fake_novel(40003, ["奇幻"], 101, create_date="2024-01-01T00:00:00+09:00",
+                          bookmarked=True)
+        assert db.classify_feed_item(old_n, 7, "follow") == (0, "follow_unbookmarked")
+        assert db.classify_feed_item(recent_n, 7, "follow") == (None, "follow_recent")
+        assert db.classify_feed_item(bm_n, 7, "follow") == (1, "follow_bookmark")
+        assert db.classify_feed_item(old_n, 7, "recommended") == (0, "recommended_unbookmarked")
+        assert db.classify_feed_item(bm_n, 7, "recommended") == (1, "bookmark_feed")
+        assert db.classify_feed_item(old_n, 7, "new") == (0, "new_unbookmarked")
+        assert db.classify_feed_item(recent_n, 7, "new") == (None, "new_recent")
+        print(f"{PASS_MARK} 标注规则：新作记 NULL / 过窗转负 / 已收藏转正（三通道共用）")
+
+        # 窗口保护：弱负样本（new_unbookmarked 等）不能把 *_recent 未标注转负；
+        # 强信号（read_unbookmarked，用户真的打开过）可以
+        n1 = fake_novel(41001, ["奇幻"], 103, create_date=now_iso)
+        db.upsert_novel(conn, n1, label=None, label_source="recommended_recent")
+        res = db.upsert_novel(conn, fake_novel(41001, ["奇幻"], 103, create_date=now_iso),
+                              label=0, label_source="new_unbookmarked")
+        assert res["label"] is None, f"弱负样本不应越过老化窗口: {res}"
+        res = db.upsert_novel(conn, fake_novel(41001, ["奇幻"], 103, create_date=now_iso),
+                              label=0, label_source="read_unbookmarked")
+        assert res["label"] == 0, f"强信号应能越过窗口: {res}"
+        # 👎 粘性：显式负样本不被弱信号覆盖，只有 👍 能覆盖
+        db.record_feedback(conn, 41002, "dislike")
+        res = db.upsert_novel(conn, fake_novel(41002, ["奇幻"], 103, create_date=now_iso),
+                              label=0, label_source="new_unbookmarked")
+        assert res["label"] == -1, f"👎 应粘性保留: {res}"
+        res = db.upsert_novel(conn, fake_novel(41002, ["奇幻"], 103, create_date=now_iso),
+                              label=1, label_source="bookmark_public")
+        assert res["label"] == 1, f"👍 应能覆盖 👎: {res}"
+        print(f"{PASS_MARK} 标签粘性：弱负不越窗、👎 不被降级、👍 最高优先")
+
+        # ---- 斜杠拼标签拆分（入库 + 库内迁移）----
+        rec = db.parse_novel(fake_novel(45001, ["催眠/洗脑/改造", "R-18", "Fate/Grand Order"], 101))
+        tags_n = json.loads(rec["tags"])
+        assert tags_n == ["催眠", "洗脑", "改造", "R-18", "Fate/Grand Order"], f"拆分错误: {tags_n}"
+        assert rec["r18"] == 1
+        conn.execute("INSERT INTO novels(novel_id, title, tags, label, label_source, first_seen) "
+                     "VALUES(45002, '', '[\"催眠/洗脑/改造\"]', NULL, 'impression', '2024-01-01')")
+        conn.commit()
+        db._normalize_stored_tags(conn)
+        tags_m = json.loads(
+            conn.execute("SELECT tags FROM novels WHERE novel_id=45002").fetchone()["tags"])
+        assert tags_m == ["催眠", "洗脑", "改造"], f"库内迁移失败: {tags_m}"
+        print(f"{PASS_MARK} 斜杠拼标签：入库自动拆分 + 库内自动迁移（系列名不拆）")
+
+        from core import features as _ft
+        rows_t = [
+            {"label": 1, "user_id": 301, "user_name": "作者", "tags": json.dumps(["奇幻"]),
+             "text_length": 100, "total_bookmarks": 10, "total_view": 10,
+             "create_date": "2025-06-01T00:00:00+09:00"},
+            {"label": 0, "user_id": 302, "user_name": "作者", "tags": json.dumps(["校园"]),
+             "text_length": 100, "total_bookmarks": 10, "total_view": 10,
+             "create_date": "2025-06-01T00:00:00+09:00"},
+        ]
+        X_t = _ft.build_frame(rows_t, {"301", "302"})
+        pipe_t = _ft.build_pipeline({"model": "logreg"})
+        pipe_t.fit(X_t, [1, 0])
+        pos_p, _ = _ft.taste_profile(pipe_t, rows_t, top_pos=50, top_neg=0)
+        anames = [n for n, _ in pos_p if n.startswith("作者:") and "其他" not in n]
+        assert len(anames) == len(set(anames)), f"口味画像作者名重复: {anames}"
+        print(f"{PASS_MARK} 口味画像：同名作者用 id 消歧，不输出重复行")
+
+        # 未知模型名回退到逻辑回归（而不是 NameError）
+        from core import features
+        pipe_fb = features.build_pipeline({"model": "nonexistent"})
+        assert pipe_fb.named_steps["clf"].__class__.__name__ == "LogisticRegression"
+
+        db.upsert_novel(conn, fake_novel(40004, ["奇幻"], 102,
+                                         create_date="2024-01-01T00:00:00+09:00"),
+                        label=None, label_source="follow_recent")
+        db.upsert_novel(conn, fake_novel(40005, ["奇幻"], 102, create_date=now_iso),
+                        label=None, label_source="follow_recent")
+        db.upsert_novel(conn, fake_novel(40006, ["校园"], 202,
+                                         create_date="2024-01-01T00:00:00+09:00"),
+                        label=None, label_source="recommended_recent")
+        db.upsert_novel(conn, fake_novel(40007, ["校园"], 202, create_date=now_iso),
+                        label=None, label_source="recommended_recent")
+        aged = db.age_unlabeled(conn, {"follow_recent": 7, "recommended_recent": 7})
+        lab = {r["novel_id"]: r["label"] for r in
+               conn.execute("SELECT novel_id, label FROM novels WHERE novel_id>=40004")}
+        assert aged >= 2 and lab[40004] == 0 and lab[40005] is None \
+            and lab[40006] == 0 and lab[40007] is None, f"老化转正错误: aged={aged}, {lab}"
+        print(f"{PASS_MARK} 老化转正：过窗作品→负样本，窗口内保持 NULL（关注流+推荐流）")
+
+        # 缺失发布日期的作品：视为已过窗（否则永久滞留 NULL）
+        nodate = fake_novel(46001, ["奇幻"], 104, create_date="")
+        assert db.classify_feed_item(nodate, 7, "recommended") ==             (0, "recommended_unbookmarked")
+        db.upsert_novel(conn, nodate, label=None, label_source="recommended_recent")
+        db.age_unlabeled(conn, {"recommended_recent": 7})
+        row_nd = conn.execute("SELECT label FROM novels WHERE novel_id=46001").fetchone()
+        assert row_nd["label"] == 0, f"缺失日期作品未能过窗转负: {dict(row_nd)}"
+        print(f"{PASS_MARK} 缺失日期的作品视为已过窗，可正常转负")
+
+        w = db.sample_weights(
+            [{"label": 0, "label_source": "recommended_unbookmarked"},
+             {"label": 0, "label_source": "follow_unbookmarked"},
+             {"label": 0, "label_source": "new_unbookmarked"},
+             {"label": 0, "label_source": "read_unbookmarked"},
+             {"label": 0, "label_source": "title_skipped"},
+             {"label": -1, "label_source": "explicit_dislike"},
+             {"label": -1, "label_source": "not_interested"},
+             {"label": 1, "label_source": "explicit_mid"},
+             {"label": 1, "label_source": "bookmark_public"}],
+            cfg["train"]["negative_weights"])
+        assert w == [0.5, 1.0, 1.0, 0.7, 0.3, 1.5, 0.8, 0.4, 1.0], \
+            f"PU 降权映射错误: {w}"
+        print(f"{PASS_MARK} PU 式样本权重：推荐流 0.5 / 已读 0.7 / 标题跳过 0.3 / 👎 1.5 / 🚫 0.8 / 中评 0.4")
+
+        # ---- 3. 推荐打分 + 标签屏蔽 ----
+        import recommend
+        assert recommend.load_auto_boost() == {}, "测试隔离失败：读到了真实项目的自动权重"
+        feed = [
+            fake_novel(30001, ["奇幻", "战斗", "冒险"], 101),              # 高分
+            fake_novel(30002, ["校园", "日常", "恋爱"], 201),              # 低分
+            fake_novel(30003, ["奇幻", "魔法", "R-18"], 101),              # 应被屏蔽
+            fake_novel(30004, ["奇幻", "异世界"], 102, bookmarked=True),   # 已收藏，不展示
+            fake_novel(30005, ["校园", "青春"], 202),                      # 低分
+        ]
+        stats = recommend.main(cfg, db_path=db_path, model_path=model_path,
+                               feed=feed, open_browser=False)
+        assert stats["new"] == 5, f"新评分数量错误: {stats}"
+        assert stats["blocked"] == 1, f"屏蔽数量错误: {stats}"
+        assert stats["shown"] == 3, f"展示数量错误(应排除1屏蔽+1已收藏): {stats}"
+
+        report = (tmp / "report.html").read_text(encoding="utf-8")
+        main_part = report.split("<details>")[0]  # 正文（折叠的屏蔽明细之前）
+        assert "测试小说30001" in main_part and "测试小说30002" in main_part
+        assert "测试小说30003" not in main_part, "被屏蔽作品出现在了报告正文"
+        assert "测试小说30004" not in report, "已收藏作品出现在了报告正文"
+        assert "屏蔽 1 部" in report, "报告统计行缺少屏蔽数"
+        assert "测试小说30003" in report, "屏蔽明细折叠区应列出被屏蔽作品供核对"
+        assert "命中标签：R-18" in report, "屏蔽明细未列出命中标签"
+        assert "稍后再看" in main_part and "sendLater" in report, \
+            "报告缺少「稍后再看」按钮或其处理函数"
+        print(f"{PASS_MARK} 打分+屏蔽+报告：新 {stats['new']} / 屏蔽 {stats['blocked']} / 展示 {stats['shown']}")
+
+        # 屏蔽记录已入库（含命中标签）
+        row = conn.execute(
+            "SELECT blocked, blocked_by FROM scores WHERE novel_id=30003").fetchone()
+        assert row["blocked"] == 1 and json.loads(row["blocked_by"]) == ["R-18"], \
+            f"屏蔽记录入库错误: {dict(row)}"
+
+        # blocked_as_negatives=False 时，屏蔽作品不参与训练（标签级过滤）
+        rows = db.load_labeled(conn, exclude_blocked=True, blocked_tags=["R-18"])
+        assert 30003 not in {r["novel_id"] for r in rows}, "屏蔽作品混入了训练集"
+        print(f"{PASS_MARK} 屏蔽作品已记录且默认不参与训练")
+
+        # 老化窗口内的新作：已曝光（打分+展示）但未标注（不参与训练）
+        feed_recent = [fake_novel(34001, ["奇幻", "战斗"], 101, create_date=now_iso)]
+        st_recent = recommend.main(cfg, db_path=db_path, model_path=model_path,
+                                   feed=feed_recent, open_browser=False)
+        assert st_recent["shown"] == 1, f"窗口内新作应正常展示: {st_recent}"
+        row = conn.execute(
+            "SELECT label, label_source FROM novels WHERE novel_id=34001").fetchone()
+        assert row["label"] is None and row["label_source"] == "recommended_recent", \
+            f"窗口内新作应为未标注: {dict(row)}"
+        assert conn.execute("SELECT 1 FROM scores WHERE novel_id=34001").fetchone()
+        print(f"{PASS_MARK} 已曝光≠已标注：新作打分展示但 label=NULL，不污染训练集")
+
+        # ---- 3.45 显式反馈（👍/😐/👎）、曝光转弱负样本、反馈服务器 ----
+        r1 = db.record_feedback(conn, 30002, "like")     # 0 → 1
+        r2 = db.record_feedback(conn, 30001, "dislike")  # 0 → -1
+        r3 = db.record_feedback(conn, 30004, "dislike")  # 已收藏的不降级
+        assert r1["label"] == 1 and r2["label"] == -1 and r3["label"] == 1, \
+            f"反馈标签错误: {r1} {r2} {r3}"
+        r4 = db.record_feedback(conn, 41003, "mid")      # 中评 → 弱正样本
+        assert r4["label"] == 1, f"中评标签错误: {r4}"
+        row_mid = conn.execute(
+            "SELECT label_source FROM novels WHERE novel_id=41003").fetchone()
+        assert row_mid["label_source"] == "explicit_mid", f"中评来源错误: {dict(row_mid)}"
+        w_fb = db.sample_weights(
+            [{"label": -1, "label_source": "explicit_dislike"},
+             {"label": 1, "label_source": "explicit_like"}],
+            cfg["train"]["negative_weights"])
+        assert w_fb == [1.5, 1.0], f"👎 权重错误: {w_fb}"
+        rows_fb = db.load_labeled(conn, exclude_blocked=True, blocked_tags=["R-18"])
+        fb_map = {r["novel_id"]: r["label"] for r in rows_fb}
+        assert fb_map.get(30001) == -1 and fb_map.get(30002) == 1, \
+            f"load_labeled 未包含 -1 或反馈丢失: {fb_map.get(30001)} {fb_map.get(30002)}"
+        print(f"{PASS_MARK} 显式反馈：👍→正样本 😐→弱正样本 👎→强负样本(1.5)，收藏不被降级")
+
+        # 四档严重度：🚫(-1, 0.8) < 👎(-1, 1.5) < 👍(1)；👍 只升不降
+        db.record_feedback(conn, 46002, "not_interested")
+        src = conn.execute("SELECT label_source FROM novels WHERE novel_id=46002")             .fetchone()["label_source"]
+        assert src == "not_interested", f"不感兴趣来源错误: {src}"
+        db.record_feedback(conn, 46002, "dislike")
+        src = conn.execute("SELECT label_source FROM novels WHERE novel_id=46002")             .fetchone()["label_source"]
+        assert src == "explicit_dislike", f"不喜欢应覆盖不感兴趣: {src}"
+        db.record_feedback(conn, 46002, "not_interested")
+        src = conn.execute("SELECT label_source FROM novels WHERE novel_id=46002")             .fetchone()["label_source"]
+        assert src == "explicit_dislike", f"不感兴趣不应降低严重度: {src}"
+        db.record_feedback(conn, 46002, "mid")
+        lab = conn.execute("SELECT label FROM novels WHERE novel_id=46002").fetchone()["label"]
+        assert lab == -1, f"中评不应改动已不喜欢的作品: {lab}"
+        r_like = db.record_feedback(conn, 46002, "like")
+        assert r_like["label"] == 1, f"👍 应覆盖一切: {r_like}"
+        print(f"{PASS_MARK} 四档严重度：🚫可被👎覆盖、负向不被中评削弱、👍 覆盖一切")
+
+        # 中等评价不计入收藏率统计（tune_boost / 口味画像）
+        import tune_boost
+        wq, _ = tune_boost.compute_weights(
+            [{"label": 1, "label_source": "bookmark_public", "tags": json.dumps(["共同"]),
+              "create_date": "2025-06-01T00:00:00+09:00"},
+             {"label": 1, "label_source": "bookmark_public", "tags": json.dumps(["共同"]),
+              "create_date": "2025-06-01T00:00:00+09:00"},
+             {"label": 1, "label_source": "bookmark_public", "tags": json.dumps(["共同"]),
+              "create_date": "2025-06-01T00:00:00+09:00"},
+             {"label": 1, "label_source": "bookmark_public", "tags": json.dumps(["共同"]),
+              "create_date": "2025-06-01T00:00:00+09:00"},
+             {"label": 0, "label_source": "new_unbookmarked", "tags": json.dumps(["别的"]),
+              "create_date": "2025-06-01T00:00:00+09:00"},
+             {"label": 1, "label_source": "explicit_mid", "tags": json.dumps(["中评独有"]),
+              "create_date": "2025-06-01T00:00:00+09:00"}],
+            {"min_total": 1, "smoothing": 1.0, "recent_weight": 0.5,
+             "recent_days": 90, "min_factor": 1.0, "max_factor": 3.0})
+        assert "中评独有" not in wq and "共同" in wq, f"中评泄漏进收藏率统计: {wq}"
+        print(f"{PASS_MARK} 中等评价不进收藏率统计（训练计入、统计排除）")
+
+        meta2 = train.main(cfg, db_path=db_path, model_path=model_path)
+        assert meta2["temporal_auc"] is not None and meta2["n_dislike"] >= 1, \
+            f"含 👎 的训练失败: {meta2}"
+        print(f"{PASS_MARK} 含 👎 标签的训练通过（时间切分 AUC={meta2['temporal_auc']:.3f}）")
+
+        db.record_impressions(conn, [34001])
+        conn.execute("UPDATE impressions SET first_seen='2024-01-01T00:00:00' "
+                     "WHERE novel_id=34001")
+        conn.execute("INSERT INTO novels(novel_id, title, tags, label, label_source, "
+                     "first_seen) VALUES(36001, '', '[]', NULL, 'impression', '2024-01-01')")
+        conn.execute("INSERT INTO impressions(novel_id, first_seen, last_seen, times) "
+                     "VALUES(36001, '2024-01-01T00:00:00', '2024-01-01T00:00:00', 1)")
+        conn.commit()
+        converted = db.age_impressions(conn, 3)
+        row_conv = conn.execute(
+            "SELECT label, label_source FROM novels WHERE novel_id=34001").fetchone()
+        row_skel = conn.execute(
+            "SELECT label FROM novels WHERE novel_id=36001").fetchone()
+        assert converted >= 1 and row_conv["label"] == 0 \
+            and row_conv["label_source"] == "title_skipped", \
+            f"曝光转负失败: {converted}, {dict(row_conv)}"
+        assert row_skel["label"] is None, "空特征骨架行不应被转换"
+        print(f"{PASS_MARK} 标题跳过：曝光过窗→弱负样本（空元数据行不转换）")
+
+        import server as srv
+        import threading
+        import urllib.error
+        import urllib.request
+        httpd = srv.make_server(port=0, db_path=db_path, report_path=tmp / "report.html")
+        port = httpd.server_address[1]
+        token = (tmp / "remote_token").read_text(encoding="utf-8").strip()
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            def _post(path, obj):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(obj).encode(),
+                    headers={"Content-Type": "application/json"})
+                return urllib.request.urlopen(req).read()
+
+            # 无 token 一律 403（接口与报告页）
+            try:
+                _post("/api/feedback", {"novel_id": 30005, "verdict": "dislike"})
+                assert False, "无 token 应被拒绝"
+            except urllib.error.HTTPError as e:
+                assert e.code == 403, f"无 token 应 403: {e.code}"
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/")
+                assert False, "无 token 访问报告应被拒绝"
+            except urllib.error.HTTPError as e:
+                assert e.code == 403, f"无 token 读报告应 403: {e.code}"
+
+            # 带 token → 打分与曝光上报正常入库
+            _post("/api/feedback", {"novel_id": 30005, "verdict": "dislike",
+                                    "token": token})
+            assert conn.execute("SELECT label FROM novels WHERE novel_id=30005") \
+                .fetchone()["label"] == -1, "服务器反馈未入库"
+            _post("/api/impression", {"ids": [35001], "token": token})
+            assert conn.execute("SELECT 1 FROM impressions WHERE novel_id=35001").fetchone(), \
+                "插件曝光未入库"
+
+            # 批量打分：🚫 不感兴趣应用于多部作品
+            _post("/api/feedback_batch",
+                  {"ids": [34001, 46001], "verdict": "not_interested", "token": token})
+            labs = {r["novel_id"]: (r["label"], r["label_source"]) for r in conn.execute(
+                "SELECT novel_id, label, label_source FROM novels WHERE novel_id IN (34001, 46001)")}
+            assert labs[34001] == (-1, "not_interested") and labs[46001] == (-1, "not_interested"),                 f"批量不感兴趣未生效: {labs}"
+            # 🔖 稍后再看：转发到 pixiv marker（离线桩），不往库里写任何行/标签
+            orig_marker = srv._marker_novel
+            marker_calls = []
+
+            def _marker_boom(nid):
+                raise SystemExit("[终止] config.yaml 尚未填写 refresh_token")
+
+            srv._marker_novel = lambda nid: marker_calls.append(nid) or {}
+            try:
+                _post("/api/read_later", {"novel_id": 30007, "token": token})
+                assert marker_calls == [30007], \
+                    f"read_later 未调用 pixiv marker: {marker_calls}"
+                assert conn.execute(
+                    "SELECT COUNT(*) c FROM novels WHERE novel_id=30007"
+                ).fetchone()["c"] == 0, "marker 不应在 novels 表新增行（不改变训练标签）"
+                srv._marker_novel = _marker_boom
+                try:
+                    _post("/api/read_later", {"novel_id": 30007, "token": token})
+                    assert False, "pixiv 未登录（SystemExit）应返回 500"
+                except urllib.error.HTTPError as e:
+                    assert e.code == 500, f"marker 失败应 500: {e.code}"
+            finally:
+                srv._marker_novel = orig_marker
+
+            # 带 token 读报告，且页面注入了打分令牌
+            html_srv = urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/?token={token}").read().decode("utf-8")
+            assert "sendFb" in html_srv and "测试小说" in html_srv, "服务器返回的报告异常"
+            assert "window.FB_TOKEN" in html_srv, "报告未注入打分令牌"
+        finally:
+            httpd.shutdown()
+        print(f"{PASS_MARK} 反馈服务器：token 鉴权 / 打分 / 曝光上报 / 报告页全部可用")
+
+        # ---- 3.46 订阅标签：增量抓取 + 独立区块推荐 ----
+        import subscribe
+        cfg_sub = deepcopy(cfg)
+        cfg_sub["subscribe"]["tags"] = ["奇幻"]
+        tags = subscribe.resolve_tags(cfg_sub["subscribe"], {})
+        assert tags == ["奇幻"], f"订阅标签解析错误: {tags}"
+        tags2 = subscribe.resolve_tags(
+            {"tags": ["手动"], "auto_from_boost": 5, "min_factor": 1.3},
+            {"甲": 1.5, "乙": 1.2, "丙": 1.4})
+        assert tags2 == ["手动", "甲", "丙"], f"订阅标签解析错误: {tags2}"
+
+        tags3 = subscribe.resolve_tags(
+            {"tags": ["手动"], "auto_from_boost": 1, "min_factor": 1.3, "from_train": 2},
+            {"甲": 1.5}, train_tags=["甲", "乙", "丙"])
+        assert tags3 == ["手动", "甲", "乙", "丙"], f"三来源合并错误: {tags3}"
+
+        # 口味画像（口味塔）来源：from_taste 控制名额，不占 from_train 配额
+        tags4 = subscribe.resolve_tags(
+            {"tags": ["手动"], "auto_from_boost": 1, "min_factor": 1.3,
+             "from_train": 1, "from_taste": 2},
+            {"甲": 1.5}, train_tags=["甲", "乙"], taste_tags=["丙", "丁", "戊"])
+        assert tags4 == ["手动", "甲", "乙", "丙", "丁"], f"四来源合并错误: {tags4}"
+        tags5 = subscribe.resolve_tags(
+            {"tags": [], "auto_from_boost": 0, "from_train": 1, "from_taste": 0},
+            {}, train_tags=["甲"], taste_tags=["丙"])
+        assert tags5 == ["甲"], f"from_taste=0 应关闭口味画像来源: {tags5}"
+
+        class FakeSubClient:
+            def __init__(self):
+                self.calls = []
+            def search_novels(self, word, **kw):
+                self.calls.append((word, kw))
+                return iter([fake_novel(37001, ["奇幻", "战斗"], 101,
+                                        create_date="2026-09-01T00:00:00+09:00"),
+                             fake_novel(37002, ["校园", "R-18"], 202,
+                                        create_date="2026-09-02T00:00:00+09:00")])
+
+        fc = FakeSubClient()
+        n_crawled = subscribe.crawl_new(conn, fc, cfg_sub, tags)
+        assert n_crawled == 2, f"订阅抓取数量错误: {n_crawled}"
+        word, kw = fc.calls[0]
+        assert word == "奇幻" and kw.get("sort") == "date_desc"             and kw.get("search_target") == "exact_match_for_tags"             and "start_date" in kw and "end_date" in kw, f"搜索参数错误: {kw}"
+        row = conn.execute(
+            "SELECT label, label_source FROM novels WHERE novel_id=37001").fetchone()
+        assert row["label"] is None and row["label_source"] == "subscription",             f"订阅作品应保持未标注: {dict(row)}"
+        last = db.get_tag_last_crawl(conn, "奇幻")
+        assert last, "游标未记录"
+        subscribe.crawl_new(conn, fc, cfg_sub, tags)
+        assert fc.calls[-1][1].get("start_date") == last[:10],             f"增量窗口未沿用游标: {fc.calls[-1][1]}"
+
+        import joblib
+        model_t = joblib.load(model_path)
+        sub_items = subscribe.score_and_render_items(conn, model_t, ["R-18"], {})
+        sub_ids = [i["novel_id"] for i in sub_items]
+        assert sub_ids == [37001], f"订阅展示错误（37002 应被 R-18 屏蔽）: {sub_ids}"
+        html_sub = recommend.render_report(cfg, [], [], 0, None, sub_items)
+        assert "📬 订阅标签新作（1）" in html_sub and "sendFb" in html_sub
+        assert 'data-v="not_interested"' in html_sub, "订阅区块缺少 🚫 不感兴趣按钮"
+        assert "sendLater" in html_sub, "订阅区块缺少 🔖 稍后再看按钮"
+        print(f"{PASS_MARK} 订阅标签：增量抓取/游标窗口/独立区块推荐 + 四档打分按钮")
+
+        # ---- 3.47 采集分页：search_novels 参数正确、novel_new 游标翻页（不联网）----
+        from core.pixiv_client import PixivClient
+        c = PixivClient({"proxy": "", "request_delay_min": 0, "request_delay_max": 0})
+        search_calls = []
+
+        def fake_search(**kw):
+            search_calls.append(kw)
+
+            class R:
+                novels = []
+            return R()
+
+        c.api.search_novel = fake_search
+        list(c.search_novels("物語", max_pages=1))
+        assert search_calls and search_calls[0].get("word") == "物語" \
+            and search_calls[0].get("sort") == "date_asc", \
+            f"search_novels 调用参数错误（可能重复绑定 word/sort）: {search_calls}"
+
+        pages = {None: [{"id": 30}, {"id": 29}],
+                 29: [{"id": 28}, {"id": 27}],
+                 27: []}
+        new_calls = []
+
+        def fake_new(**kw):
+            new_calls.append(kw)
+
+            class R:
+                novels = pages.get(kw.get("max_novel_id"), [])
+            return R()
+
+        c.api.novel_new = fake_new
+        ids = [int(n["id"]) for n in c.new_novels(max_pages=3)]
+        assert ids == [30, 29, 28, 27], f"novel_new 游标翻页错误: {ids}"
+        assert new_calls[0] == {} and new_calls[1] == {"max_novel_id": 29}, \
+            f"novel_new 游标参数错误: {new_calls}"
+        print(f"{PASS_MARK} 采集分页：search_novels 参数正确、novel_new 游标翻页")
+
+        def fake_bm(**kw):
+            class R:
+                novels = [{"id": 1}]
+                next_url = "https://app-api.pixiv.net/v1/user/bookmarks/novel?offset=30"
+            return R()
+
+        c.api.user_bookmarks_novel = fake_bm
+        got = list(c.bookmarks(1, "public", max_pages=5))
+        assert got == [{"id": 1}], f"bookmarks 去重/停滞保护失败: {got}"
+        print(f"{PASS_MARK} bookmarks 翻页保护：去重 + 页数上限 + 停滞检测")
+
+        # ---- 3.47c 简单负样本：自动补充"过于频繁"的标签为检索词（不联网）----
+        # 语料 100 行（60 正 / 40 负，p0=0.6，中性带 [0.5,1.2]×p0 → 收藏率 [0.3,0.72]）：
+        #   短篇 100/60（通用，=手写词）｜通用A/通用B 40/18（中性带，应入选）
+        #   屏蔽名 20/8（中性带，验证屏蔽名显式排除）｜心头好 30/30（>上界，排除）
+        #   讨厌词 30/3（<下界，排除）｜零收藏 25/0（lift=0，排除）
+        #   罕见 10/6（在带内但 <min_support，排除）｜50users入り 40/18（徽章，排除）
+        conn_e = db.connect(tmp / "easy.db")
+        for i in range(60):
+            tags = ["短篇", "心头好"] + (["通用A", "通用B", "50users入り"] if i < 18 else []) \
+                + (["屏蔽名"] if i >= 52 else []) + (["罕见"] if i >= 54 else []) \
+                + (["讨厌词"] if i >= 57 else [])
+            db.upsert_novel(conn_e, fake_novel(60000 + i, tags, 701),
+                            label=1, label_source="bookmark_public")
+        for i in range(40):
+            tags = ["短篇"] + (["通用A", "50users入り"] if i < 22 else []) \
+                + (["通用B"] if i >= 18 else []) + (["屏蔽名"] if i < 12 else []) \
+                + (["讨厌词"] if i < 27 else []) + (["零收藏"] if i < 25 else []) \
+                + (["罕见"] if i >= 36 else [])
+            db.upsert_novel(conn_e, fake_novel(61000 + i, tags, 801),
+                            label=0, label_source="new_unbookmarked")
+        conn_e.commit()
+        rows_a = db.load_labeled(conn_e, exclude_blocked=True, blocked_tags=[])
+        assert len(rows_a) == 100, f"语料行数错误: {len(rows_a)}"
+        cc = {"easy_negative_auto_tags": 5, "easy_negative_auto_ratio": 0.2,
+              "easy_negative_auto_min_support": 20, "easy_negative_auto_max_lift": 1.2,
+              "easy_negative_auto_min_lift": 0.5}
+        got = collect_data.auto_negative_tags(rows_a, {"collect": cc}, [])
+        assert got == ["短篇", "通用A", "通用B", "屏蔽名"], f"自动检索词挑选错误: {got}"
+        assert collect_data.auto_negative_tags(rows_a, {"collect": cc}, []) == got, \
+            "同一输入两次结果应同序（确定性）"
+        got2 = collect_data.auto_negative_tags(
+            rows_a, {"collect": dict(cc, easy_negative_auto_tags=2)}, [])
+        assert got2 == ["短篇", "通用A"], f"n_auto 截断错误: {got2}"
+        # 小语料冷启动：N=10 时 ratio×N=2 没有意义，min_support=20 应挡住全部
+        # （load_labeled 走 label 索引不保证行序，按 novel_id 显式取前 10 部正样本）
+        rows_small = [r for r in rows_a if 60000 <= r["novel_id"] < 60010]
+        assert len(rows_small) == 10
+        assert collect_data.auto_negative_tags(
+            rows_small, {"collect": cc}, []) == [], "小语料应被 min_support 挡住"
+        got3 = collect_data.auto_negative_tags(
+            rows_small, {"collect": dict(cc, easy_negative_auto_min_support=1)}, [])
+        assert got3 == ["心头好", "短篇", "通用A", "通用B"], \
+            f"降低 min_support 后应放行（证明上一步是下限在起作用）: {got3}"
+        # 屏蔽标签名显式排除：blocked_tags_as_negatives=true 时屏蔽作品进统计，
+        # 屏蔽名本身（在带内）也不能入选
+        got4 = collect_data.auto_negative_tags(rows_a, {"collect": cc}, ["屏蔽名"])
+        assert got4 == ["短篇", "通用A", "通用B"], f"屏蔽名应被显式排除: {got4}"
+        rows_l = db.load_labeled(conn_e, exclude_blocked=True, blocked_tags=["屏蔽名"])
+        assert len(rows_l) == 80 and "屏蔽名" not in \
+            collect_data.auto_negative_tags(rows_l, {"collect": cc}, ["屏蔽名"]), \
+            "屏蔽作品应被剔除且屏蔽名不入候选"
+
+        def _words(manual, n_auto, rows=None, blocked=None):
+            cfg_e = deepcopy(cfg)
+            cfg_e["collect"]["easy_negative_words"] = manual
+            cfg_e["collect"]["easy_negative_auto_tags"] = n_auto
+            return collect_data.easy_negative_search_words(
+                cfg_e, rows_a if rows is None else rows, blocked or [])
+
+        assert _words(["短篇"], 3) == ["短篇", "通用A", "通用B"], \
+            "检索词池合并错误（手写词在前、自动词去重）"
+        assert _words(["短篇"], 0) == ["短篇"], "auto=0 应关闭自动补充"
+        assert _words([], 3) == ["短篇", "通用A", "通用B"], \
+            "无手写词时全部自动补充（合格标签不足 n_auto 时有多少给多少）"
+        conn_e.close()
+        print(f"{PASS_MARK} 简单负样本：自动补充高频通用标签为检索词"
+              "（中性带+支持度下限+确定性；心头好/讨厌词/徽章/屏蔽名均排除）")
+
+        # ---- 3.48 稍后再看：marker_add 走 marker/add 端点（不联网）----
+        marker_calls = []
+
+        def fake_marker(method, url, headers=None, params=None, data=None,
+                        req_auth=True):
+            marker_calls.append({"method": method, "url": url,
+                                 "data": dict(data or {}), "req_auth": req_auth})
+            return {}
+
+        c.api.no_auth_requests_call = fake_marker
+        c.api.parse_result = lambda r: r
+        res = c.marker_add(99999)
+        m = marker_calls[0]
+        assert m["url"] == c.api.hosts + "/v1/novel/marker/add" \
+            and m["method"] == "POST" and m["data"] == {"illust_id": 99999} \
+            and m["req_auth"], f"marker_add 请求参数错误: {m}"
+        assert res == {}, "marker_add 应透传 parse_result 结果"
+        print(f"{PASS_MARK} 稍后再看：marker_add 走 POST /v1/novel/marker/add"
+              "（illust_id 传小说 id）")
+
+        # ---- 3.47b 语言过滤：抓取只保留中文作品 ----
+        from core.langfilter import is_chinese, keep_novel
+        assert is_chinese({"title": "测试小说", "caption": "这是中文简介"})
+        assert is_chinese({"title": "【咒术回战】五条悟之死",
+                           "caption": "原作：鬼滅の刃，OOC 注意，雷点自避"}), \
+            "简介引用日文原名的中文作品不应被误杀"
+        assert is_chinese({"title": "哨向同人集",
+                           "caption": "原作：鬼滅の刃 / ヒロアカ，无CP，OOC注意"}), \
+            "短简介引用多个日文原名也不应误杀"
+        assert not is_chinese({"title": "ようこそ！", "caption": "日本語の小説です。"})
+        assert not is_chinese({"title": "novel", "caption": "This is an English novel."})
+        assert not is_chinese({"title": "東京喰種:re",
+                               "caption": "二次創作です、よろしくお願いします！"})
+        assert not is_chinese({"title": "ﾃｽﾄ小説", "caption": ""}), "半角片假名也应识别"
+        assert is_chinese({"title": "", "caption": ""}), "标题简介全空无法判定，应保留"
+        assert keep_novel({"title": "ようこそ", "caption": "日本語です。",
+                           "is_bookmarked": True}), "已收藏作品无条件保留"
+        print(f"{PASS_MARK} 语言过滤：中文/引用日文原名的中文保留，日文英文剔除")
+
+        c_lang = PixivClient({"proxy": "", "request_delay_min": 0, "request_delay_max": 0})
+        assert c_lang.only_chinese, "only_chinese 应默认开启"
+        lang_feed = [
+            {"id": 61001, "title": "中文作品", "caption": "简介"},
+            {"id": 61002, "title": "ようこそ", "caption": "日本語の小説です。"},
+            {"id": 61003, "title": "English only", "caption": "no cjk"},
+            {"id": 61004, "title": "日本語の作品", "caption": "日本語です。",
+             "is_bookmarked": True},
+        ]
+
+        def fake_rec_lang(**kw):
+            class R:
+                novels = lang_feed
+                next_url = None
+            return R()
+
+        c_lang.api.novel_recommended = fake_rec_lang
+        got_lang = [int(n["id"]) for n in c_lang.recommended(max_pages=1)]
+        assert got_lang == [61001, 61004], \
+            f"推荐流语言过滤错误（应只留中文+已收藏）: {got_lang}"
+        c_all = PixivClient({"proxy": "", "request_delay_min": 0, "request_delay_max": 0,
+                             "collect": {"only_chinese": False}})
+        c_all.api.novel_recommended = fake_rec_lang
+        assert [int(n["id"]) for n in c_all.recommended(max_pages=1)] == \
+            [61001, 61002, 61003, 61004], "关闭 only_chinese 后不应过滤"
+
+        # 整页日文不算"停滞"：翻页要继续到有中文的一页
+        lang_pages = ([{"id": 62001, "title": "ようこそ", "caption": "日本語の小説です。"}],
+                      [{"id": 62002, "title": "中文作品", "caption": "简介"}])
+
+        def fake_seq(**kw):
+            class R:
+                novels = lang_pages[1 if kw else 0]
+                next_url = None if kw else \
+                    "https://app-api.pixiv.net/v1/novel/recommended?offset=30"
+            return R()
+
+        c_lang.api.novel_recommended = fake_seq
+        got_seq = [int(n["id"]) for n in c_lang.recommended(max_pages=2)]
+        assert got_seq == [62002], f"日文页不应中断翻页: {got_seq}"
+        print(f"{PASS_MARK} 客户端语言过滤：推荐流只留中文（已收藏除外），整页日文不中断翻页")
+
+        # ---- 3.48 recommend 交互模式应启动反馈服务器（回归：feed 重赋值后仍能识别交互）----
+        import webbrowser
+        import recommend as rec_mod
+        import server as srv_mod
+        served = {}
+        orig_client = rec_mod.PixivClient
+        orig_serve = srv_mod.serve_blocking
+        orig_urls = srv_mod.access_urls
+        orig_open = webbrowser.open
+
+        class _FakeClient:
+            def __init__(self, cfg):
+                self.user_id = 1
+
+            def login(self):
+                pass
+
+            def recommended(self, pages):
+                return iter([fake_novel(38001, ["奇幻", "战斗"], 101)])
+
+            def search_novels(self, word, **kw):
+                return iter([])
+
+        rec_mod.PixivClient = _FakeClient
+        srv_mod.access_urls = lambda port=None: [f"http://127.0.0.1:{port}/?token=x"]
+        srv_mod.serve_blocking = \
+            lambda port=None, db_path=None, report_path=None: served.update(ok=True)
+        webbrowser.open = lambda *a, **k: False
+        try:
+            st_srv = rec_mod.main(cfg, db_path=db_path, model_path=model_path,
+                                  open_browser=True)
+        finally:
+            rec_mod.PixivClient = orig_client
+            srv_mod.serve_blocking = orig_serve
+            srv_mod.access_urls = orig_urls
+            webbrowser.open = orig_open
+        assert served.get("ok") and st_srv["new"] == 1, \
+            f"交互模式未启动反馈服务器: served={served}, stats={st_srv}"
+        print(f"{PASS_MARK} recommend 交互模式：feed 未注入时正确启动反馈服务器")
+
+        # ---- 3.5 高价值标签（boost_tags）----
+        from recommend import apply_boost, normalize_boost
+        assert abs(apply_boost(0.5, {"X": 3.0}, ["X"]) - 0.75) < 1e-9
+        assert abs(apply_boost(0.5, {"X": 2.0, "Y": 3.0}, ["X", "Y"]) - 6 / 7) < 1e-9
+        assert apply_boost(0.5, {"X": 3.0}, []) == 0.5
+        assert normalize_boost({"boost_tags": ["A", "B"], "boost_factor": 2.5}) == \
+            {"A": 2.5, "B": 2.5}
+        assert normalize_boost({"boost_tags": {"A": 3.0}}) == {"A": 3.0}
+        print(f"{PASS_MARK} boost 赔率加权与配置解析")
+
+        # ---- 3.52 slate 多样性（MMR+作者配额）与分档 ----
+        from recommend import apply_diversity, tier_for
+        mk = lambda nid, score, tags, author="甲": {
+            "novel_id": nid, "score": score, "tags": tags, "author": author}
+        pool = [mk(1, 0.9, ["a", "b"]), mk(2, 0.85, ["a", "b"]),
+                mk(3, 0.8, ["c"]), mk(4, 0.6, ["d"], author="乙")]
+        picked = apply_diversity(pool, top_n=3, mmr_lambda=0.7, max_per_author=2)
+        ids = [i["novel_id"] for i in picked]
+        assert ids == [1, 3, 4], f"MMR 重排错误: {ids}"
+
+        flood = [mk(11, 0.9, ["a"]), mk(12, 0.85, ["b"]), mk(13, 0.8, ["c"]),
+                 mk(14, 0.6, ["d"], author="乙")]
+        ids2 = [i["novel_id"] for i in
+                apply_diversity(flood, top_n=3, mmr_lambda=0.7, max_per_author=2)]
+        assert 14 in ids2 and ids2[:2] == [11, 12],             f"作者配额失效: {ids2}"
+        assert all(
+            sum(1 for i in picked if i["author"] == a) <= 2
+            for a in {i["author"] for i in picked})
+
+        assert [tier_for(x, [0.9, 0.5, 0.1]) for x in (0.9, 0.5, 0.1)] ==             ["强推", "可看", "略过"]
+        print(f"{PASS_MARK} slate 多样性：MMR 去冗余 + 同作者配额；分档 前20%强推/前50%可看")
+
+        assert "days_since_publish" not in features.FEATURE_COLUMNS,             "时间混淆特征应已移除"
+        print(f"{PASS_MARK} 评分特征已移除发布时间（老化逻辑不受影响）")
+
+        # ---- 系列/简介特征 ----
+        rec = db.parse_novel(fake_novel(47001, ["奇幻"], 101, series=True))
+        assert rec["series_title"] == "某系列"
+        sl = db.series_like_counts(conn)
+        assert isinstance(sl, dict)
+        X_f = features.build_frame([rec], set(), series_likes={"某系列": 3})
+        assert X_f["series_likes"].iloc[0] == 3.0, "同系列加分未生效"
+        assert X_f["series_likes"].iloc[0] >= 0 and "caption" in X_f.columns
+        cap = features.clean_caption("<br>测试<b>简介</b>  第二行")
+        assert cap == "测试 简介 第二行", f"简介清洗错误: {cap!r}"
+        X_n = features.build_frame([rec], set())
+        assert X_n["series_likes"].iloc[0] == 0.0, "未传映射时应为 0"
+        print(f"{PASS_MARK} 系列/简介特征：同系列已收藏数=3、caption 清洗入列")
+
+        # ---- users入り 人气徽章：不进内容标签，单独作数值特征 ----
+        rec_b = db.parse_novel(fake_novel(
+            48001, ["オリジナルR-18小説100users入り", "纯爱"], 101))
+        X_b = features.build_frame([rec_b], set())
+        assert X_b["users_badge"].iloc[0] == 100.0, f"徽章阈值未提取: {X_b['users_badge'].iloc[0]}"
+        toks = X_b["tags_str"].iloc[0].split(features.TAG_SEP)
+        assert "オリジナルR-18小説100users入り" not in toks and "纯爱" in toks,             f"徽章应从内容标签中剔除: {toks}"
+        cands_b = train.high_value_tag_candidates(
+            [{"label": 1, "label_source": "bookmark_public",
+              "tags": json.dumps(["100users入り"])},
+             {"label": 1, "label_source": "bookmark_public",
+              "tags": json.dumps(["100users入り"])}],
+            min_pos=1, min_total=1)
+        assert all("users入り" not in t for t, *_ in cands_b),             f"人气徽章不应进高价值候选: {cands_b}"
+        print(f"{PASS_MARK} users入り 徽章：不进内容标签/候选，阈值单独作为热度特征")
+
+        cfg_boost = deepcopy(cfg)
+        cfg_boost["recommend"]["boost_tags"] = ["校园"]  # 负样本侧标签，效果可观察
+        feed_boost = [fake_novel(31001, ["校园", "日常"], 201)]
+        recommend.main(cfg_boost, db_path=db_path, model_path=model_path,
+                       feed=feed_boost, open_browser=False)
+        report_b = (tmp / "report.html").read_text(encoding="utf-8")
+        assert "★ 高价值：校园" in report_b, "报告缺少高价值徽章"
+        s_boost = conn.execute("SELECT score FROM scores WHERE novel_id=31001").fetchone()["score"]
+
+        conn.execute("DELETE FROM scores WHERE novel_id=31001")
+        conn.commit()
+        recommend.main(cfg, db_path=db_path, model_path=model_path,
+                       feed=feed_boost, open_browser=False)
+        s_plain = conn.execute("SELECT score FROM scores WHERE novel_id=31001").fetchone()["score"]
+        assert s_boost > s_plain, f"boost 未生效：加权后 {s_boost} 未高于原始 {s_plain}"
+        print(f"{PASS_MARK} boost 生效：加权 {s_boost:.4f} > 原始 {s_plain:.4f}，徽章已展示")
+
+        # 屏蔽优先于加权：同时命中屏蔽与高价值标签时仍被屏蔽
+        feed_bb = [fake_novel(32001, ["校园", "R-18"], 201)]
+        st_bb = recommend.main(cfg_boost, db_path=db_path, model_path=model_path,
+                               feed=feed_bb, open_browser=False)
+        assert st_bb["blocked"] == 1 and st_bb["shown"] == 0, f"屏蔽未压过加权: {st_bb}"
+        report_bb = (tmp / "report.html").read_text(encoding="utf-8")
+        assert "测试小说32001" not in report_bb.split("<details>")[0], "加权作品绕过了屏蔽"
+        print(f"{PASS_MARK} 屏蔽优先：同时命中屏蔽+高价值标签时仍被屏蔽")
+
+        # ---- 3.6 自动调权（tune_boost）与 recommend 合并 ----
+        import tune_boost
+        w = tune_boost.main(cfg, db_path=db_path, out_path=tmp / "auto_boost.yaml",
+                            verbose=False)
+        assert (tmp / "auto_boost.yaml").exists(), "自动权重文件未生成"
+        assert all(1.0 <= v <= 3.0 for v in w.values()), f"倍率越界: {w}"
+        assert w["奇幻"] > 1.0, f"正样本侧标签倍率应高于下限: {w}"
+        assert "校园" not in w, f"倍率恰为下限的标签不应写入: {w.get('校园')}"
+        print(f"{PASS_MARK} 自动调权：奇幻={w['奇幻']}（高于均值），下限倍率标签不写入文件")
+
+        feed_auto = [fake_novel(33001, ["奇幻", "战斗"], 101)]
+        recommend.main(cfg, db_path=db_path, model_path=model_path,
+                       feed=feed_auto, open_browser=False)
+        s_auto = conn.execute(
+            "SELECT score FROM scores WHERE novel_id=33001").fetchone()["score"]
+
+        # 对照组：移除自动权重文件后取原始分
+        (tmp / "auto_boost.yaml").rename(tmp / "auto_boost.bak")
+        conn.execute("DELETE FROM scores WHERE novel_id=33001")
+        conn.commit()
+        recommend.main(cfg, db_path=db_path, model_path=model_path,
+                       feed=feed_auto, open_browser=False)
+        s_raw = conn.execute(
+            "SELECT score FROM scores WHERE novel_id=33001").fetchone()["score"]
+        expect = recommend.apply_boost(
+            s_raw, {"奇幻": w["奇幻"], "战斗": w["战斗"]}, ["奇幻", "战斗"])
+        assert abs(s_auto - expect) < 1e-9, f"自动权重未按倍率生效: {s_auto} != {expect}"
+
+        # 手动配置覆盖同名的自动权重
+        (tmp / "auto_boost.bak").rename(tmp / "auto_boost.yaml")
+        cfg_manual = deepcopy(cfg)
+        cfg_manual["recommend"]["boost_tags"] = {"奇幻": 10.0}
+        conn.execute("DELETE FROM scores WHERE novel_id=33001")
+        conn.commit()
+        recommend.main(cfg_manual, db_path=db_path, model_path=model_path,
+                       feed=feed_auto, open_browser=False)
+        s_man = conn.execute(
+            "SELECT score FROM scores WHERE novel_id=33001").fetchone()["score"]
+        expect_m = recommend.apply_boost(s_raw, {"奇幻": 10.0, "战斗": w["战斗"]},
+                                         ["奇幻", "战斗"])
+        assert abs(s_man - expect_m) < 1e-9, f"手动覆盖未生效: {s_man} != {expect_m}"
+
+        print(f"{PASS_MARK} recommend 合并自动权重（多标签倍率连乘），手动配置优先")
+
+        # ---- 3.7 评分接口抽象（P0）：旧/新格式统一走 score_records ----
+        # 默认模型已改为 two_tower，旧格式（仅 pipeline）兼容需显式训练一个单模型来验证
+        cfg_lr = deepcopy(cfg)
+        cfg_lr["train"]["model"] = "logreg"
+        model_lr_path = tmp / "model_lr.joblib"
+        train.main(cfg_lr, db_path=db_path, model_path=model_lr_path)
+        model_lr = joblib.load(model_lr_path)
+        assert model_lr["model_type"] == "single", \
+            f"logreg 应保存单模型: {model_lr.get('model_type')}"
+        rec_p0 = db.parse_novel(fake_novel(48001, ["奇幻"], 101))
+        X_p0 = features.build_frame([rec_p0], set(model_lr["top_authors"]))
+        old_pred = float(model_lr["pipeline"].predict_proba(X_p0)[0, 1])
+        new_pred = float(features.score_records(model_lr, [rec_p0])[0])
+        assert abs(old_pred - new_pred) < 1e-9, \
+            f"score_records 旧格式兼容失败: {old_pred} != {new_pred}"
+        scored_p0 = float(features.score_records(
+            {"scorer": features.PipelineScorer(model_lr["pipeline"]),
+             "top_authors": model_lr["top_authors"]}, [rec_p0])[0])
+        assert abs(scored_p0 - old_pred) < 1e-9, "score_records 新格式（scorer）失败"
+        print(f"{PASS_MARK} 评分接口：旧/新格式统一 score_records，结果一致")
+
+        # ---- 3.8 两塔模型（P1）：训练 + 打分链路 ----
+        cfg_tt = deepcopy(cfg)
+        cfg_tt["train"]["model"] = "two_tower"
+        model_tt_path = tmp / "model_tt.joblib"
+        meta_tt = train.main(cfg_tt, db_path=db_path, model_path=model_tt_path)
+        assert meta_tt is not None, "两塔训练失败"
+        assert "quality_auc" in meta_tt and "taste_auc" in meta_tt \
+            and "blend_auc" in meta_tt, f"两塔 meta 缺字段: {meta_tt}"
+        model_tt = joblib.load(model_tt_path)
+        assert model_tt["model_type"] == "two_tower", \
+            f"合成数据口味塔强，应保存两塔: {model_tt.get('model_type')}, meta={meta_tt}"
+        assert meta_tt["taste_auc"] > 0.9 and meta_tt["blend_auc"] > 0.9, meta_tt
+        assert meta_tt["temporal_auc"] == meta_tt["blend_auc"], "temporal_auc 应取融合 AUC"
+        scorer_tt = model_tt["scorer"]
+        assert hasattr(scorer_tt, "taste_pipeline") and hasattr(scorer_tt, "quality_pipeline")
+        prof_pos, prof_neg = features.taste_profile(
+            scorer_tt.taste_pipeline, db.load_labeled(conn))
+        assert prof_pos or prof_neg, "两塔口味画像为空（特征名与系数错位）"
+        p_tt = float(features.score_records(
+            model_tt, [db.parse_novel(fake_novel(49002, ["奇幻"], 101))])[0])
+        assert 0.0 < p_tt < 1.0, f"两塔概率越界: {p_tt}"
+        st_tt = recommend.main(cfg, db_path=db_path, model_path=model_tt_path,
+                               feed=[fake_novel(49001, ["奇幻", "战斗"], 101)],
+                               open_browser=False)
+        assert st_tt["new"] == 1, f"两塔模型打分链路失败: {st_tt}"
+        print(f"{PASS_MARK} 两塔模型：质量 {meta_tt['quality_auc']:.3f} / 口味 "
+              f"{meta_tt['taste_auc']:.3f} / 融合 {meta_tt['blend_auc']:.3f}，打分链路通")
+
+        # ---- 3.9 run_id 采集批次 + schema v2 迁移（P2）----
+        import sqlite3
+        rid = db.new_run_id()
+        assert rid
+        db.upsert_novel(conn, fake_novel(50001, ["奇幻"], 101, bookmarked=True),
+                        label=1, label_source="bookmark_public", run_id=rid)
+        r_rid = conn.execute("SELECT run_id FROM novels WHERE novel_id=50001").fetchone()
+        assert r_rid["run_id"] == rid, f"run_id 未写入: {dict(r_rid)}"
+        db.upsert_novel(conn, fake_novel(50001, ["奇幻"], 101),
+                        label=None, label_source="recommended_recent", run_id="OTHER")
+        r_rid2 = conn.execute("SELECT run_id FROM novels WHERE novel_id=50001").fetchone()
+        assert r_rid2["run_id"] == rid, f"run_id 被更新改写: {dict(r_rid2)}"
+        conn.commit()  # 释放写锁，避免 recommend 的新连接 "database is locked"
+        recommend.main(cfg, db_path=db_path, model_path=model_path,
+                       feed=[fake_novel(50002, ["奇幻", "战斗"], 101)], open_browser=False)
+        r_rid3 = conn.execute("SELECT run_id FROM novels WHERE novel_id=50002").fetchone()
+        assert r_rid3["run_id"], "recommend 链路未写入 run_id"
+
+        legacy = tmp / "legacy.db"
+        lc = sqlite3.connect(legacy)
+        lc.executescript(
+            "CREATE TABLE novels (novel_id INTEGER PRIMARY KEY, title TEXT, tags TEXT, "
+            "label INTEGER, label_source TEXT, first_seen TEXT);"
+            "PRAGMA user_version=1;")
+        lc.commit()
+        lc.close()
+        lc2 = db.connect(legacy)
+        cols = {row["name"] for row in lc2.execute("PRAGMA table_info(novels)")}
+        assert "run_id" in cols, f"迁移未补 run_id: {cols}"
+        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 2, "user_version 未升到 2"
+        lc2.close()
+        print(f"{PASS_MARK} run_id：首次写入/更新不改写/recommend 链路带批次；旧库自动迁移到 v2")
+
+        # ---- 4. 去重：同一批 feed 再跑一次应零新增 ----
+        stats2 = recommend.main(cfg, db_path=db_path, model_path=model_path,
+                                feed=feed, open_browser=False)
+        assert stats2["new"] == 0, f"去重失败，第二次仍评了 {stats2['new']} 部"
+        print(f"{PASS_MARK} 去重：重复运行新评分 0 部")
+
+        conn.close()
+        print("\n全部冒烟测试通过 ✔")
+    finally:
+        settings.DATA_DIR = old_dd
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

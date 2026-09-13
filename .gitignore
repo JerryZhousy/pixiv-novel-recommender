@@ -1,0 +1,10 @@
+# 凭据与本地数据，切勿提交
+config.yaml
+data/
+
+__pycache__/
+*.pyc
+
+# 编辑器/工具目录
+.idea/
+.zcode/

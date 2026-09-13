@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Pixiv 小说推荐 · {{ generated_at }}</title>
+<style>
+  body{font-family:"Segoe UI",system-ui,"Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#222}
+  .wrap{max-width:880px;margin:0 auto;padding:24px 16px 40px}
+  header h1{font-size:20px;margin:0 0 6px}
+  .meta{color:#666;font-size:13px;margin-bottom:18px;line-height:1.6}
+  .card{background:#fff;border-radius:10px;padding:14px 16px;margin-bottom:10px;
+        box-shadow:0 1px 3px rgba(0,0,0,.08);display:flex;gap:14px;align-items:flex-start}
+  .rank{font-size:18px;font-weight:700;color:#98a1ad;width:34px;flex:none;text-align:right;padding-top:2px}
+  .main{flex:1;min-width:0}
+  .title{font-size:16px;font-weight:600;line-height:1.4}
+  .title a{color:#1a73e8;text-decoration:none}
+  .title a:hover{text-decoration:underline}
+  .badge{display:inline-block;font-size:11px;border-radius:3px;padding:1px 6px;margin-left:6px;vertical-align:2px;font-weight:400}
+  .badge.series{background:#e8f0fd;color:#1a56b8}
+  .badge.r18b{background:#fde8e8;color:#c0392b}
+  .badge.boost{background:#fff7e0;color:#b8860b}
+  .fb{margin-top:8px;display:flex;gap:6px;justify-content:flex-end}
+  .fb button{font-size:12px;border:1px solid #d8dde5;background:#fff;border-radius:6px;
+             padding:3px 10px;cursor:pointer;color:#556}
+  .fb button:hover{background:#f0f3f8}
+  .fb button.on-like{background:#e6f5e9;border-color:#7cc47f;color:#1a8837}
+  .fb button.on-dislike{background:#fdecec;border-color:#e08b8b;color:#c0392b}
+  .fb button.on-ni{background:#f1eef7;border-color:#b3a5d8;color:#6b5b95}
+  .fb button.on-mid{background:#f3f0e8;border-color:#c8b98a;color:#8a7433}
+  .fb button.on-bm{background:#e5f2fd;border-color:#7ab8e8;color:#0a6ebd}
+  .selbox{flex:none;margin-top:4px;width:16px;height:16px;cursor:pointer}
+  .batchbar{position:sticky;top:0;z-index:9;background:#fff;border-radius:10px;
+            padding:10px 14px;margin-bottom:14px;box-shadow:0 1px 4px rgba(0,0,0,.12);
+            display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px}
+  .batchbar button{font-size:13px;border:1px solid #d8dde5;background:#fff;border-radius:6px;
+                   padding:4px 10px;cursor:pointer;color:#445}
+  .batchbar button:hover{background:#f0f3f8}
+  .batchbar .cnt{color:#666;margin-left:auto}
+  h2.sub{font-size:16px;margin:22px 0 10px}
+  .by{font-size:13px;color:#666;margin:3px 0 6px}
+  .tags{margin:4px 0 6px;display:flex;flex-wrap:wrap;gap:6px}
+  .tag{font-size:12px;background:#eef1f6;border-radius:4px;padding:2px 8px;color:#445}
+  .tag.r18t{background:#fde8e8;color:#c0392b}
+  .stats{font-size:12px;color:#888}
+  .scorebox{width:120px;flex:none;text-align:right}
+  .tier{display:inline-block;font-size:14px;font-weight:700;border-radius:6px;padding:3px 10px}
+  .tier.t3{background:#e6f5e9;color:#1a8837}
+  .tier.t2{background:#e8f0fd;color:#1a56b8}
+  .tier.t1{background:#eef1f6;color:#8892a0}
+  .pct{font-size:11px;color:#98a1ad;margin-top:5px}
+  details{margin-top:18px;font-size:13px;color:#555;background:#fff;border-radius:10px;
+          padding:12px 16px;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+  details li{margin:3px 0}
+  .empty{color:#888;background:#fff;border-radius:10px;padding:20px;text-align:center;
+         box-shadow:0 1px 3px rgba(0,0,0,.06)}
+  footer{margin-top:20px;font-size:12px;color:#999;line-height:1.6}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>📚 Pixiv 小说推荐报告</h1>
+    <div class="meta">
+      生成时间 {{ generated_at }} ｜ 模型留出集 AUC {{ auc }}{% if auc_detail %}（{{ auc_detail }}）{% endif %}<br>
+      本次新评分 {{ total_scored }} 部 ｜ 展示 {{ items|length }} 部 ｜ 订阅新作 {{ sub_items|length }} 部 ｜ 屏蔽 {{ blocked_items|length }} 部
+    </div>
+  </header>
+
+  {% if items or sub_items %}
+  <div class="batchbar">
+    <label style="cursor:pointer"><input type="checkbox" id="selall"> 全选</label>
+    <span class="cnt" id="selcount">已选 0 部</span>
+    <button onclick="sendBatch('like')">👍 喜欢</button>
+    <button onclick="sendBatch('mid')">😐 一般</button>
+    <button onclick="sendBatch('dislike')">👎 不喜欢</button>
+    <button onclick="sendBatch('not_interested')">🚫 不感兴趣</button>
+  </div>
+  {% endif %}
+
+  {% if items %}
+    {% for it in items %}
+    <div class="card">
+      <input type="checkbox" class="selbox" data-id="{{ it.novel_id }}">
+      <div class="rank">{{ it.rank }}</div>
+      <div class="main">
+        <div class="title">
+          <a href="{{ it.url }}" target="_blank" rel="noopener">{{ it.title }}</a>
+          {% if it.is_series %}<span class="badge series">系列</span>{% endif %}
+          {% if it.r18 %}<span class="badge r18b">R-18</span>{% endif %}
+          {% if it.boosted %}<span class="badge boost">★ 高价值：{{ it.boost_tags|join('、') }}</span>{% endif %}
+        </div>
+        <div class="by">作者：{{ it.author }}</div>
+        <div class="tags">
+          {% for t in it.tags %}<span class="tag {{ 'r18t' if t in ('R-18','R-18G') }}">{{ t }}</span>{% endfor %}
+        </div>
+        <div class="stats">
+          {{ it.text_length }} 字 ｜ 收藏 {{ it.total_bookmarks }} ｜ 浏览 {{ it.total_view }}
+          {% if it.series_title %} ｜ 系列《{{ it.series_title }}》{% endif %}
+        </div>
+      </div>
+      <div class="scorebox">
+        {% if it.tier == '强推' %}<span class="tier t3">强推</span>
+        {% elif it.tier == '可看' %}<span class="tier t2">可看</span>
+        {% else %}<span class="tier t1">略过</span>{% endif %}
+        <div class="pct">优于本次 {{ it.beat_pct }}% 候选</div>
+        <div class="fb">
+          <button data-id="{{ it.novel_id }}" onclick="sendLater(this)">🔖 稍后再看</button>
+          <button data-id="{{ it.novel_id }}" data-v="like" onclick="sendFb(this)">👍 喜欢</button>
+          <button data-id="{{ it.novel_id }}" data-v="mid" onclick="sendFb(this)">😐 一般</button>
+          <button data-id="{{ it.novel_id }}" data-v="dislike" onclick="sendFb(this)">👎 不喜欢</button>
+          <button data-id="{{ it.novel_id }}" data-v="not_interested" onclick="sendFb(this)">🚫 不感兴趣</button>
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  {% else %}
+    <div class="empty">本次没有符合条件的新作品（可能都被过滤/屏蔽，或推荐流已全部评分过）。</div>
+  {% endif %}
+
+  {% if sub_items %}
+  <h2 style="font-size:16px;margin:22px 0 10px">📬 订阅标签新作（{{ sub_items|length }}）</h2>
+  {% for it in sub_items %}
+  <div class="card">
+    <input type="checkbox" class="selbox" data-id="{{ it.novel_id }}">
+    <div class="main">
+      <div class="title">
+        <a href="{{ it.url }}" target="_blank" rel="noopener">{{ it.title }}</a>
+        {% if it.is_series %}<span class="badge series">系列</span>{% endif %}
+        {% if it.r18 %}<span class="badge r18b">R-18</span>{% endif %}
+        {% if it.boosted %}<span class="badge boost">★ 高价值：{{ it.boost_tags|join('、') }}</span>{% endif %}
+      </div>
+      <div class="by">作者：{{ it.author }}</div>
+      <div class="tags">
+        {% for t in it.tags %}<span class="tag {{ 'r18t' if t in ('R-18','R-18G') }}">{{ t }}</span>{% endfor %}
+      </div>
+      <div class="stats">
+        {{ it.text_length }} 字 ｜ 收藏 {{ it.total_bookmarks }} ｜ 浏览 {{ it.total_view }}
+      </div>
+    </div>
+    <div class="scorebox">
+      {% if it.tier == '强推' %}<span class="tier t3">强推</span>
+      {% elif it.tier == '可看' %}<span class="tier t2">可看</span>
+      {% else %}<span class="tier t1">略过</span>{% endif %}
+      <div class="pct">优于订阅内 {{ it.beat_pct }}% 候选</div>
+      <div class="fb">
+        <button data-id="{{ it.novel_id }}" onclick="sendLater(this)">🔖</button>
+        <button data-id="{{ it.novel_id }}" data-v="like" onclick="sendFb(this)">👍</button>
+        <button data-id="{{ it.novel_id }}" data-v="mid" onclick="sendFb(this)">😐</button>
+        <button data-id="{{ it.novel_id }}" data-v="dislike" onclick="sendFb(this)">👎</button>
+        <button data-id="{{ it.novel_id }}" data-v="not_interested" onclick="sendFb(this)">🚫</button>
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+  {% endif %}
+
+  {% if blocked_items %}
+  <details>
+    <summary>本次被屏蔽标签过滤掉的作品（{{ blocked_items|length }} 部，点击展开）</summary>
+    <ul>
+      {% for b in blocked_items %}
+      <li>{{ b.title }} — 命中标签：{{ b.blocked_by|join('、') }}
+          <a href="{{ b.url }}" target="_blank" rel="noopener">链接</a></li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+
+  <footer>
+    分数由本地训练的口味模型生成，仅供参考。屏蔽标签可在 config.yaml 的 blocked_tags 中调整。<br>
+    👍 喜欢 / 😐 一般 / 👎 不喜欢 / 🚫 不感兴趣 打分会直接成为训练样本
+    （需通过 python recommend.py / server.py 打开的本地页面操作）。<br>
+    🔖 稍后再看会把作品加入 pixiv「标记」（官方稍后再读，非书签），
+    不直接成为训练样本；读完喜欢请收藏或点 👍。<br>
+    所有数据仅保存在本机 data/ 目录。
+  </footer>
+</div>
+<script>
+var selAll = document.getElementById('selall');
+if (selAll) {
+  selAll.addEventListener('change', function () {
+    document.querySelectorAll('.selbox').forEach(function (c) { c.checked = selAll.checked; });
+    updateSelCount();
+  });
+}
+document.querySelectorAll('.selbox').forEach(function (c) {
+  c.addEventListener('change', updateSelCount);
+});
+function updateSelCount() {
+  var n = document.querySelectorAll('.selbox:checked').length;
+  var el = document.getElementById('selcount');
+  if (el) el.textContent = '已选 ' + n + ' 部';
+}
+function getSelectedIds() {
+  return Array.prototype.map.call(
+    document.querySelectorAll('.selbox:checked'),
+    function (c) { return parseInt(c.dataset.id, 10); });
+}
+function kindLabel(kind) {
+  return kind === 'like' ? '喜欢' : (kind === 'mid' ? '一般'
+    : (kind === 'dislike' ? '不喜欢' : '不感兴趣'));
+}
+function sendBatch(kind) {
+  var ids = getSelectedIds();
+  if (!ids.length) { alert('请先勾选作品（可勾选顶部"全选"）'); return; }
+  fetch('/api/feedback_batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids: ids, verdict: kind, token: window.FB_TOKEN || '' })
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d && d.ok) {
+      document.querySelectorAll('.selbox:checked').forEach(function (c) { c.checked = false; });
+      updateSelCount();
+      document.getElementById('selcount').textContent =
+        '✔ 已对 ' + d.updated + ' 部作品标记「' + kindLabel(kind) + '」（下次 train.py 生效）';
+    } else { alert('操作失败：' + ((d && d.error) || '未知错误')); }
+  }).catch(function () { alert('批量操作需要通过本地服务器打开（python recommend.py 或 python server.py）'); });
+}
+function sendFb(btn) {
+  var id = btn.dataset.id, v = btn.dataset.v;
+  fetch('/api/feedback', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({novel_id: parseInt(id, 10), verdict: v,
+                          token: window.FB_TOKEN || ''})
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d && d.ok) {
+      var box = btn.parentElement;
+      box.querySelectorAll('button').forEach(function (b) { b.classList.remove('on-like', 'on-dislike', 'on-mid', 'on-ni', 'on-bm'); });
+      btn.classList.add(v === 'like' ? 'on-like' : (v === 'mid' ? 'on-mid' : (v === 'dislike' ? 'on-dislike' : 'on-ni')));
+      btn.textContent = v === 'like' ? '👍 已记录' : (v === 'mid' ? '😐 已记录' : (v === 'dislike' ? '👎 已记录' : '🚫 已记录'));
+    } else { alert('保存失败：' + ((d && d.error) || '未知错误')); }
+  }).catch(function () { alert('打分需要通过本地服务器打开（python recommend.py 或 python server.py）'); });
+}
+function sendLater(btn) {
+  var id = btn.dataset.id;
+  btn.disabled = true;
+  fetch('/api/read_later', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({novel_id: parseInt(id, 10), token: window.FB_TOKEN || ''})
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    if (d && d.ok) {
+      btn.classList.add('on-bm');
+      btn.textContent = '🔖 已标记';
+    } else {
+      btn.disabled = false;
+      alert('稍后再看失败：' + ((d && d.error) || '未知错误'));
+    }
+  }).catch(function () {
+    btn.disabled = false;
+    alert('稍后再看需要通过本地服务器打开（python recommend.py 或 python server.py）');
+  });
+}
+</script>
+</body>
+</html>

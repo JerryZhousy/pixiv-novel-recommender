@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<style>
+  body{width:220px;font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:13px;margin:0;padding:12px}
+  h1{font-size:14px;margin:0 0 8px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .state{font-weight:700}
+  .state.on{color:#1a8837}
+  .state.off{color:#c0392b}
+  .hint{color:#888;font-size:11px;line-height:1.5;margin-top:10px}
+  a{color:#1a73e8;text-decoration:none}
+</style>
+</head>
+<body>
+  <h1>📚 小说口味采集器</h1>
+  <div class="row">
+    <span>上报"看到过"的作品</span>
+    <label style="cursor:pointer">
+      <input type="checkbox" id="toggle" style="vertical-align:-2px">
+      <span class="state off" id="state">关闭</span>
+    </label>
+  </div>
+  <div class="hint">
+    默认关闭以避免误采集。开启后，pixiv 页面上看到过的小说会被记录；
+    "看到后一直没点开"的会成为弱负样本（collect_data.py 自动转换）。<br>
+    需要本地服务器（python server.py / recommend.py）正在运行，并在 content.js
+    顶部填入 data/remote_token 的内容。
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,494 @@
+"""SQLite 存储层：小说元数据、样本标签、评分与曝光记录。
+
+标签语义（PU 式：未收藏 ≠ 不喜欢）：
+  1    = 正样本（收藏 / 报告里点 👍，可靠；一旦置 1 永久保留）
+  0    = 负样本（可靠来源：关注流过老化窗口仍未收藏 / 全站新作 / 已读未收藏；
+         推荐流未收藏属"难负但带噪"降权；标题跳过属弱负样本低权重）
+  -1   = 报告里点 👎（显式强负样本，训练权重最高）
+  NULL = 已曝光但未标注（老化窗口内的 feed 新作 / 只有曝光记录的作品）
+"""
+import json
+import secrets
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import features, settings
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS novels (
+    novel_id        INTEGER PRIMARY KEY,
+    title           TEXT,
+    user_id         INTEGER,
+    user_name       TEXT,
+    tags            TEXT,
+    caption         TEXT,
+    text_length     INTEGER DEFAULT 0,
+    total_bookmarks INTEGER DEFAULT 0,
+    total_view      INTEGER DEFAULT 0,
+    is_series       INTEGER DEFAULT 0,
+    series_title    TEXT,
+    create_date     TEXT,
+    r18             INTEGER DEFAULT 0,
+    label           INTEGER,
+    label_source    TEXT,
+    first_seen      TEXT,
+    run_id          TEXT
+);
+CREATE TABLE IF NOT EXISTS scores (
+    novel_id   INTEGER PRIMARY KEY,
+    score      REAL,
+    blocked    INTEGER DEFAULT 0,
+    blocked_by TEXT,
+    scored_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS impressions (
+    novel_id   INTEGER PRIMARY KEY,
+    first_seen TEXT,
+    last_seen  TEXT,
+    times      INTEGER DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS tag_crawls (
+    tag        TEXT PRIMARY KEY,
+    last_crawl TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_novels_label ON novels(label);
+"""
+
+
+def connect(db_path=None):
+    db_path = Path(db_path) if db_path else settings.DB_PATH
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    # 迁移按 PRAGMA user_version 逐级执行，避免每次 connect 全表扫描
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version < 1:
+        _normalize_stored_tags(conn)
+        conn.execute("PRAGMA user_version = 1")
+        version = 1
+        conn.commit()
+    if version < 2:
+        _ensure_run_id_column(conn)
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    return conn
+
+
+def _ensure_run_id_column(conn):
+    """迁移 v2：为老库补 novels.run_id（新建库由 SCHEMA 直接含该列）。幂等。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(novels)")}
+    if "run_id" not in cols:
+        conn.execute("ALTER TABLE novels ADD COLUMN run_id TEXT")
+
+
+def _expand_tags(tags):
+    out = []
+    for t in tags or []:
+        for p in features.split_tag(t):
+            if p and p not in out:
+                out.append(p)
+    return out
+
+
+def _normalize_stored_tags(conn):
+    """迁移：把库内已存的斜杠拼标签拆开（幂等，无变化时不写库）。"""
+    rows = conn.execute("SELECT novel_id, tags FROM novels").fetchall()
+    changed = 0
+    for r in rows:
+        try:
+            tags = json.loads(r["tags"]) if r["tags"] else []
+        except (ValueError, TypeError):
+            continue
+        new = _expand_tags(tags)
+        if new != tags:
+            conn.execute(
+                "UPDATE novels SET tags=? WHERE novel_id=?",
+                (json.dumps(new, ensure_ascii=False), r["novel_id"]),
+            )
+            changed += 1
+    if changed:
+        conn.commit()
+
+
+def now_iso():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def new_run_id():
+    """生成一次采集/推荐运行的批次号（UTC 时间戳 + 随机后缀）。
+
+    写入 novels.run_id 表示该作品"首次入库"所属批次（更新不改写）；
+    P3 的 LambdaRank 分组可据此近似"同批曝光"（更精确需曝光级记录）。
+    """
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + secrets.token_hex(3)
+
+
+def parse_novel(n):
+    """App API 的 novel 对象 → 数据库行 dict（不含 label）。标签做斜杠拆分。"""
+    raw_tags = [t.get("name", "").strip() for t in (n.get("tags") or []) if t.get("name")]
+    tags = _expand_tags(raw_tags)
+    series = n.get("series") or {}
+    is_series = 1 if any(series.get(k) for k in ("id", "series_id", "work_id", "title")) else 0
+    return {
+        "novel_id": int(n["id"]),
+        "title": n.get("title") or "",
+        "user_id": (n.get("user") or {}).get("id"),
+        "user_name": (n.get("user") or {}).get("name") or "",
+        "tags": json.dumps(tags, ensure_ascii=False),
+        "caption": n.get("caption") or "",
+        "text_length": int(n.get("text_length") or 0),
+        "total_bookmarks": int(n.get("total_bookmarks") or 0),
+        "total_view": int(n.get("total_view") or 0),
+        "is_series": is_series,
+        "series_title": series.get("title") or "",
+        "create_date": n.get("create_date") or "",
+        "r18": 1 if ("R-18" in tags or "R-18G" in tags) else 0,
+    }
+
+
+def upsert_novel(conn, n_api_obj, label, label_source, run_id=None):
+    """插入或更新一部小说。
+
+    run_id 只在首次 INSERT 时写入（记录首次入库批次，更新不改写），
+    供将来按"同批曝光"做排序分组。
+
+    标签合并优先级：1（正样本）> -1（👎 显式负样本，粘性）> 窗口保护 > 0 > NULL。
+    - 一旦 label=1 就永久保留，任何后续信号都不能降级；
+    - 一旦 label=-1（👎）就粘性保留，只有 label=1 能覆盖；
+    - 老化窗口保护：处于 *_recent（NULL，"已曝光未标注"）的作品，
+      弱负样本来源（new_unbookmarked 等未经曝光确认的信号）不能把它转负，
+      否则"还没来得及看"会通过其他通道重新混进来。强信号
+      （read_unbookmarked，用户真的打开过）可以越过窗口。
+
+    返回 {"inserted": bool, "label": 最终label}。
+    """
+    row = parse_novel(n_api_obj)
+    nid = row["novel_id"]
+    old = conn.execute(
+        "SELECT label, label_source FROM novels WHERE novel_id=?", (nid,)
+    ).fetchone()
+
+    if old is None:
+        row["label"] = label
+        row["label_source"] = label_source
+        row["first_seen"] = now_iso()
+        row["run_id"] = run_id
+        cols = ",".join(row)
+        marks = ",".join("?" * len(row))
+        conn.execute(f"INSERT INTO novels({cols}) VALUES({marks})", tuple(row.values()))
+        return {"inserted": True, "label": label}
+
+    new_label = old["label"]
+    if label == 1 or old["label"] == 1:
+        new_label = 1
+    elif old["label"] == -1:
+        new_label = -1  # 👎 粘性：弱信号不能降级显式负样本
+    elif old["label"] is None and old["label_source"] and \
+            old["label_source"].endswith("_recent") and label == 0 \
+            and label_source not in STRONG_NEGATIVE_SOURCES:
+        new_label = None  # 窗口保护：保持未标注，到期由 age_unlabeled 转正
+    elif label == 0 or old["label"] == 0:
+        new_label = 0
+    new_source = label_source if (new_label != old["label"]) else old["label_source"]
+
+    conn.execute(
+        """UPDATE novels SET title=?, user_id=?, user_name=?, tags=?, caption=?,
+           text_length=?, total_bookmarks=?, total_view=?, is_series=?, series_title=?,
+           create_date=?, r18=?, label=?, label_source=? WHERE novel_id=?""",
+        (
+            row["title"], row["user_id"], row["user_name"], row["tags"], row["caption"],
+            row["text_length"], row["total_bookmarks"], row["total_view"], row["is_series"],
+            row["series_title"], row["create_date"], row["r18"], new_label, new_source, nid,
+        ),
+    )
+    return {"inserted": False, "label": new_label}
+
+
+def load_labeled(conn, exclude_blocked=True, blocked_tags=None):
+    """取所有已标注小说（label -1/0/1；-1 为报告里的 👎 显式负样本）。
+
+    exclude_blocked=True 且提供 blocked_tags 时，按标签精确匹配过滤掉
+    被屏蔽的作品（无论是否已评分），使其不参与训练。
+    """
+    q = "SELECT * FROM novels WHERE label IN (-1, 0, 1)"
+    rows = [dict(r) for r in conn.execute(q)]
+    # 过滤掉无任何特征的骨架行（如对不在库的作品打分时创建的空行）：
+    # 它们学不到东西，只会稀释信号
+    rows = [r for r in rows
+            if (r.get("title") or "") or (r.get("tags") and r["tags"] != "[]")]
+    if not exclude_blocked or not blocked_tags:
+        return rows
+    bset = {t.strip() for t in blocked_tags if t and t.strip()}
+    if not bset:
+        return rows
+    out = []
+    for r in rows:
+        tags = json.loads(r["tags"]) if r["tags"] else []
+        if not bset.intersection(tags):
+            out.append(r)
+    return out
+
+
+def record_score(conn, novel_id, score, blocked_by):
+    """写入评分；blocked_by 为命中的屏蔽标签列表（非空即视为被屏蔽）。"""
+    conn.execute(
+        "INSERT OR REPLACE INTO scores(novel_id, score, blocked, blocked_by, scored_at) "
+        "VALUES(?,?,?,?,?)",
+        (
+            int(novel_id), float(score), 1 if blocked_by else 0,
+            json.dumps(list(blocked_by), ensure_ascii=False), now_iso(),
+        ),
+    )
+
+
+def get_scored_ids(conn):
+    return {r["novel_id"] for r in conn.execute("SELECT novel_id FROM scores")}
+
+
+# ---------- 标注规则（采集与推荐两侧共用） ----------
+# 已收藏 = 正样本（可靠）；
+# feed 未收藏 = 「已曝光但未标注」：老化窗口内只记元数据（NULL），
+#   超窗仍未收藏才转负，训练时再按 label_source 降权（见 sample_weights）；
+# 全站新作（novel_new）= 简单负样本：不经曝光、直接标负。
+
+# 能越过老化窗口的强负向信号（用户真实接触过该作品）：
+STRONG_NEGATIVE_SOURCES = {"read_unbookmarked", "explicit_dislike"}
+
+
+def _aged(create_date, aging_days):
+    """作品是否已过老化窗口。缺失日期视为已过窗——否则这类作品会永久滞留 NULL。"""
+    if not create_date:
+        return True
+    return features.days_since_publish(create_date) >= aging_days
+
+
+def classify_feed_item(n, aging_days, channel):
+    """feed 作品 → (label, label_source)。channel: 'recommended' 或 'follow'。"""
+    if n.get("is_bookmarked"):
+        return 1, ("follow_bookmark" if channel == "follow" else "bookmark_feed")
+    if _aged(n.get("create_date"), aging_days):
+        return 0, f"{channel}_unbookmarked"
+    return None, f"{channel}_recent"
+
+
+def age_unlabeled(conn, rules):
+    """把超过老化窗口仍未标注的作品转正为负样本。
+
+    rules: {label_source: 天数}，如 {"follow_recent": 7, "recommended_recent": 7}。
+    返回转正数量。
+    """
+    aged = 0
+    for src, days in rules.items():
+        rows = conn.execute(
+            "SELECT novel_id, create_date FROM novels "
+            "WHERE label IS NULL AND label_source = ?",
+            (src,),
+        ).fetchall()
+        target = src.replace("_recent", "_unbookmarked")
+        for r in rows:
+            if _aged(r["create_date"], days):
+                conn.execute(
+                    "UPDATE novels SET label=0, label_source=? WHERE novel_id=?",
+                    (target, r["novel_id"]),
+                )
+                aged += 1
+    conn.commit()
+    return aged
+
+
+def sample_weights(rows, weight_map):
+    """按 label/label_source 分配训练权重（PU 式）。
+
+    label=1 默认 1.0，但中等评价（explicit_mid）是弱正向，单独设权
+    （默认 0.4，可调，设 0 表示中评只标记不参与训练）；
+    label=-1 按来源区分严重度：explicit_dislike（👎 不喜欢）默认 1.5、
+    not_interested（🚫 不感兴趣）默认 0.8；
+    0 → 按 label_source 查 weight_map（如 recommended_unbookmarked: 0.5）；
+    未配置的来源按 1.0。返回与 rows 等长的 list[float]。
+    """
+    out = []
+    for r in rows:
+        lab = r.get("label")
+        src = r.get("label_source") or ""
+        if lab == 1:
+            if src == "explicit_mid":
+                out.append(float((weight_map or {}).get("explicit_mid", 0.4)))
+            else:
+                out.append(1.0)
+        elif lab == -1:
+            wm = weight_map or {}
+            w = wm.get(src)  # not_interested 有自己的较低权重
+            if w is None:
+                w = wm.get("explicit_dislike", 1.5)
+            out.append(float(w))
+        else:
+            out.append(float((weight_map or {}).get(src, 1.0)))
+    return out
+
+
+def record_feedback(conn, novel_id, verdict):
+    """报告打分（四档，严重度只升不降）：
+
+      like(👍)            → 1,  explicit_like       权重 1.0（与收藏同级，最高）
+      dislike(👎)         → -1, explicit_dislike   权重 1.5（强负向）
+      not_interested(🚫)  → -1, not_interested     权重 0.8（弱负向：不感兴趣）
+      mid(😐)             → 1,  explicit_mid       权重 0.4（弱正向）
+
+    规则：👍 覆盖一切；👎 可覆盖不感兴趣/中评/未标注，但不能降级 👍；
+    不感兴趣不能覆盖不喜欢的严重度；😐 不改动已标记的负向。
+    """
+    nid = int(novel_id)
+    if verdict == "like":
+        label, source, sev = 1, "explicit_like", 3
+    elif verdict == "dislike":
+        label, source, sev = -1, "explicit_dislike", 2
+    elif verdict == "not_interested":
+        label, source, sev = -1, "not_interested", 1
+    else:
+        label, source, sev = 1, "explicit_mid", 0
+
+    old = conn.execute(
+        "SELECT label, label_source FROM novels WHERE novel_id=?", (nid,)
+    ).fetchone()
+    if old is None:
+        conn.execute(
+            "INSERT INTO novels(novel_id, title, tags, label, label_source, first_seen) "
+            "VALUES(?,?,?,?,?,?)",
+            (nid, "", "[]", label, source, now_iso()),
+        )
+        conn.commit()
+        return {"updated": False, "label": label}
+
+    old_label, old_source = old["label"], old["label_source"]
+    if old_label == 1:
+        # 正样本只被 👍 覆盖（且仅当中评想升级为喜欢时改写来源）
+        if verdict == "like" and old_source == "explicit_mid":
+            conn.execute("UPDATE novels SET label_source='explicit_like' WHERE novel_id=?",
+                         (nid,))
+        conn.commit()
+        return {"updated": False, "label": 1}
+    if old_label == -1 and sev < 2:
+        # 已"不喜欢"的作品：中评/不感兴趣不能降低严重度
+        conn.commit()
+        return {"updated": False, "label": -1}
+    conn.execute("UPDATE novels SET label=?, label_source=? WHERE novel_id=?",
+                 (label, source, nid))
+    conn.commit()
+    return {"updated": True, "label": label}
+
+
+def record_feedback_batch(conn, novel_ids, verdict):
+    """批量打分（报告的勾选+批量操作）。返回处理数量。"""
+    n = 0
+    for nid in novel_ids:
+        try:
+            record_feedback(conn, int(nid), verdict)
+            n += 1
+        except (TypeError, ValueError):
+            continue
+    return n
+
+
+def tags_of(conn, novel_ids):
+    """取一批作品的标签并集（用于"屏蔽选中作品的标签"）。"""
+    out = set()
+    for nid in novel_ids:
+        try:
+            nid = int(nid)
+        except (TypeError, ValueError):
+            continue
+        r = conn.execute("SELECT tags FROM novels WHERE novel_id=?", (nid,)).fetchone()
+        if r and r["tags"]:
+            try:
+                out.update(json.loads(r["tags"]))
+            except (ValueError, TypeError):
+                continue
+    return out
+
+
+def record_impressions(conn, novel_ids):
+    """记录"推荐里看到过"（浏览器插件上报）。返回新记录数。"""
+    now = now_iso()
+    new = 0
+    for nid in novel_ids:
+        try:
+            nid = int(nid)
+        except (TypeError, ValueError):
+            continue
+        exists = conn.execute("SELECT 1 FROM impressions WHERE novel_id=?", (nid,)).fetchone()
+        if exists:
+            conn.execute(
+                "UPDATE impressions SET last_seen=?, times=times+1 WHERE novel_id=?",
+                (now, nid),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO impressions(novel_id, first_seen, last_seen, times) "
+                "VALUES(?,?,?,1)",
+                (nid, now, now),
+            )
+            new += 1
+    conn.commit()
+    return new
+
+
+def age_impressions(conn, aging_days):
+    """曝光超过 N 天且仍无标签的作品 → 弱负样本（title_skipped）。
+
+    与 upsert 的窗口保护不同：曝光（impression）是"用户在页面上真的看到过"的
+    直接观察，所以允许它越过 feed 窗口；但权重最低（0.3）反映其弱强度。
+    只转换已有元数据（tags 非空）的作品：空特征行学不到东西，只会稀释其他信号。
+    """
+    rows = conn.execute(
+        """SELECT i.novel_id, i.first_seen FROM impressions i
+           JOIN novels n ON n.novel_id = i.novel_id
+           WHERE n.label IS NULL AND n.tags != '[]'"""
+    ).fetchall()
+    converted = 0
+    for r in rows:
+        age_days = (datetime.now() - datetime.fromisoformat(r["first_seen"])).total_seconds() / 86400
+        if age_days >= aging_days:
+            conn.execute(
+                "UPDATE novels SET label=0, label_source='title_skipped' WHERE novel_id=?",
+                (r["novel_id"],),
+            )
+            converted += 1
+    conn.commit()
+    return converted
+
+
+def get_tag_last_crawl(conn, tag):
+    r = conn.execute("SELECT last_crawl FROM tag_crawls WHERE tag=?", (tag,)).fetchone()
+    return r["last_crawl"] if r else None
+
+
+def set_tag_last_crawl(conn, tag, ts):
+    conn.execute(
+        "INSERT INTO tag_crawls(tag, last_crawl) VALUES(?,?) "
+        "ON CONFLICT(tag) DO UPDATE SET last_crawl=excluded.last_crawl",
+        (tag, ts),
+    )
+    conn.commit()
+
+
+def series_like_counts(conn):
+    """同系列已收藏部数（"同系列加分"特征的数据源）。"""
+    rows = conn.execute(
+        "SELECT series_title, COUNT(*) c FROM novels "
+        "WHERE label=1 AND is_series=1 AND series_title != '' GROUP BY series_title"
+    ).fetchall()
+    return {r["series_title"]: r["c"] for r in rows}
+
+
+def counts(conn):
+    row = conn.execute(
+        """SELECT COUNT(*) total,
+                  SUM(CASE WHEN label=1 THEN 1 ELSE 0 END) pos,
+                  SUM(CASE WHEN label IN (0,-1) THEN 1 ELSE 0 END) neg,
+                  SUM(CASE WHEN label=-1 THEN 1 ELSE 0 END) dislike
+           FROM novels"""
+    ).fetchone()
+    return {"total": row["total"] or 0, "pos": row["pos"] or 0,
+            "neg": row["neg"] or 0, "dislike": row["dislike"] or 0}

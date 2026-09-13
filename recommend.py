@@ -1,0 +1,351 @@
+"""抓取推荐流 → 打分 → 标签屏蔽 → 渲染 HTML 报告。
+
+已评分过的作品（scores 表）自动跳过，重复运行不会重复展示。
+被屏蔽标签命中的作品仍会打分并记录，只是不进报告。
+"""
+import json
+import math
+import webbrowser
+from datetime import datetime
+from pathlib import Path
+
+import joblib
+import yaml
+from jinja2 import Environment, FileSystemLoader
+
+from core import db, features, settings
+from core.pixiv_client import PixivClient
+
+
+def normalize_boost(rec_cfg):
+    """boost_tags 支持两种写法：["A","B"]（统一倍率）或 {"A": 3.0}（各自倍率）。
+
+    返回 {标签: 倍率}。
+    """
+    bt = rec_cfg.get("boost_tags") or []
+    factor = float(rec_cfg.get("boost_factor", 2.0))
+    if isinstance(bt, dict):
+        return {str(k).strip(): float(v) for k, v in bt.items() if str(k).strip()}
+    return {str(t).strip(): factor for t in bt if str(t).strip()}
+
+
+def apply_boost(prob, boost_map, matched):
+    """命中高价值标签时按赔率（odds）乘数提升分数。
+
+    在赔率空间做乘法是保持概率语义的合规方式：p=0.5、倍率 3 → p'=0.75。
+    命中多个标签时倍率连乘；结果永不低于原分数（概率已饱和时不降分）。
+    """
+    if not matched:
+        return prob
+    p = min(max(prob, 1e-6), 1.0 - 1e-6)
+    odds = p / (1.0 - p)
+    for t in matched:
+        odds *= boost_map[t]
+    return max(prob, min(odds / (1.0 + odds), 0.999))
+
+
+def apply_diversity(candidates, top_n, mmr_lambda=0.7, max_per_author=2):
+    """slate 级重排：MMR（相关性-多样性权衡）+ 同作者配额。
+
+    candidates 须已按分数降序。先按 MMR 贪心选择（λ·分数 − (1−λ)·与已选的最大
+    相似度，相似度 = 0.7·标签 Jaccard + 0.3·同作者），作者命中配额的作品跳过；
+    若配额把候选全部卡死则放开兜底，保证报告不为空。
+    """
+    def sim(a, b):
+        sa, sb = set(a["tags"]), set(b["tags"])
+        jac = len(sa & sb) / len(sa | sb) if (sa or sb) else 0.0
+        same_author = 1.0 if (a["author"] and a["author"] == b["author"]) else 0.0
+        return 0.7 * jac + 0.3 * same_author
+
+    remaining = list(candidates)
+    picked, author_cnt = [], {}
+    while remaining and len(picked) < top_n:
+        best, best_val = None, None
+        for it in remaining:
+            if it["author"] and author_cnt.get(it["author"], 0) >= max_per_author:
+                continue
+            pen = max((sim(it, p) for p in picked), default=0.0)
+            val = mmr_lambda * it["score"] - (1 - mmr_lambda) * pen
+            if best_val is None or val > best_val:
+                best, best_val = it, val
+        if best is None:  # 配额卡死兜底：取剩余最高分
+            best = remaining[0]
+        remaining.remove(best)
+        if best["author"]:
+            author_cnt[best["author"]] = author_cnt.get(best["author"], 0) + 1
+        picked.append(best)
+    return picked
+
+
+def tier_for(score, pool_sorted):
+    """按本次候选池的分位数分档（相对名次，不是概率）：前 20% 强推、前 50% 可看、其余略过。
+
+    pool_sorted 必须已按分数降序排列——调用方只排一次，避免逐条重排整个池子。
+    """
+    n = len(pool_sorted)
+    if n == 0:
+        return "可看"
+    rank = sum(1 for x in pool_sorted if x > score) + 1  # 并列分数取更优档
+    if rank <= max(1, math.ceil(n * 0.2)):
+        return "强推"
+    if rank <= max(1, math.ceil(n * 0.5)):
+        return "可看"
+    return "略过"
+
+
+def load_auto_boost(path=None):
+    """读取 tune_boost.py 生成的自动权重文件（不存在或损坏则忽略）。"""
+    p = Path(path) if path else settings.DATA_DIR / "auto_boost.yaml"
+    if not p.exists():
+        return {}
+    try:
+        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        return {str(k).strip(): float(v) for k, v in data.items() if str(k).strip()}
+    except Exception as e:
+        print(f"[警告] 自动权重文件读取失败，已忽略：{e}")
+        return {}
+
+
+def novel_url(novel_id):
+    return f"https://www.pixiv.net/novel/show.php?id={novel_id}"
+
+
+def to_item(rec, score, matched):
+    tags = rec["tags"]
+    if isinstance(tags, str):
+        tags = json.loads(tags)
+    return {
+        "novel_id": rec["novel_id"],
+        "title": rec["title"],
+        "author": rec["user_name"],
+        "url": novel_url(rec["novel_id"]),
+        "tags": tags,
+        "text_length": rec["text_length"],
+        "total_bookmarks": rec["total_bookmarks"],
+        "total_view": rec["total_view"],
+        "is_series": bool(rec["is_series"]),
+        "r18": bool(rec["r18"]),
+        "series_title": rec["series_title"],
+        "score": float(score),
+        "score_pct": int(round(float(score) * 100)),
+        "blocked_by": list(matched),
+    }
+
+
+def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=7,
+               series_likes=None, run_id=None):
+    """对推荐流中的新作品打分并入库，返回 (shown, blocked_list, new_count)。
+
+    标签语义（PU 式）：打分即"已曝光"，但训练标签要等老化窗口：
+    窗口内的未收藏新作 label=NULL（recommended_recent，不参与训练），
+    超窗仍未收藏才转负（recommended_unbookmarked，训练时降权）。
+    之后你收藏了它，收藏永远赢。boost_map 为高价值标签 → 倍率。
+    """
+    boost_map = boost_map or {}
+    already = db.get_scored_ids(conn)
+    warned = False
+
+    # 先收集本批新作品，整批构建特征、一次 predict（feed 大时显著快于逐条预测）
+    pending, pending_ids = [], set()
+    for n in feed:
+        try:
+            nid = int(n["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if nid in already or nid in pending_ids:
+            continue
+        pending.append((nid, n))
+        pending_ids.add(nid)
+
+    if not pending:
+        return [], [], 0
+
+    recs = [db.parse_novel(n) for _, n in pending]
+    probs = features.score_records(model, recs, series_likes=series_likes)
+
+    shown, blocked_list, new_count = [], [], 0
+    for (nid, n), rec, raw in zip(pending, recs, probs):
+        if "is_bookmarked" not in n and not warned:
+            warned = True
+            print("[提示] 推荐流响应缺少 is_bookmarked 字段，已收藏作品漏网时无法识别"
+                  "（后续会被收藏数据自动纠正）")
+        label, source = db.classify_feed_item(n, feed_aging_days, "recommended")
+        bookmarked = label == 1
+        db.upsert_novel(conn, n, label=label, label_source=source, run_id=run_id)
+
+        score = float(raw)
+        tag_set = json.loads(rec["tags"])
+        matched = [t for t in blocked_tags if t in tag_set]
+        matched_boost = [t for t in tag_set if t in boost_map]
+        if matched_boost:
+            score = apply_boost(score, boost_map, matched_boost)
+        db.record_score(conn, nid, score, matched)
+        new_count += 1
+
+        item = to_item(rec, score, matched)
+        item["boost_tags"] = matched_boost
+        item["boosted"] = bool(matched_boost)
+        if bookmarked:
+            continue  # 已收藏过的不需要再推荐
+        if matched:
+            blocked_list.append(item)
+        else:
+            shown.append(item)
+    conn.commit()
+    return shown, blocked_list, new_count
+
+
+def render_report(cfg, shown, blocked_list, new_count, auc, sub_items=None,
+                  auc_detail=None):
+    env = Environment(
+        loader=FileSystemLoader(settings.PACKAGE_DIR), autoescape=True
+    )
+    tpl = env.get_template("report.html.j2")
+    return tpl.render(
+        generated_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
+        auc=f"{auc:.3f}" if auc else "–",
+        auc_detail=auc_detail,
+        total_scored=new_count,
+        items=shown,
+        sub_items=sub_items or [],
+        blocked_items=blocked_list,
+    )
+
+
+def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
+         auto_boost_path=None):
+    cfg = cfg or settings.load_config()
+    model_path = Path(model_path) if model_path else settings.MODEL_PATH
+    db_path = Path(db_path) if db_path else settings.DB_PATH
+
+    if not model_path.exists():
+        raise SystemExit("[终止] 未找到模型文件，请先运行: python train.py")
+    try:
+        model = joblib.load(model_path)
+    except Exception as e:
+        raise SystemExit(
+            f"[终止] 模型加载失败：{e}。通常是 sklearn 版本变化导致反序列化不兼容，"
+            "请重新运行 python train.py")
+    import sklearn
+    mver = model.get("meta", {}).get("sklearn_version")
+    if mver and mver != sklearn.__version__:
+        print(f"[提示] 模型由 sklearn {mver} 训练，当前 {sklearn.__version__}；"
+              f"如出现异常请重新运行 python train.py")
+
+    # interactive 必须在 feed 被重新赋值前确定：feed 一旦是生成器就不再是 None，
+    # 若在下面用 `feed is None` 判断会永远为假，导致反馈服务器分支成为死代码。
+    interactive = feed is None
+    client = None
+    if feed is None:
+        client = PixivClient(cfg)
+        client.login()
+        feed = client.recommended(int(cfg["recommend"]["pages"]))
+
+    blocked_tags = [t.strip() for t in cfg["recommend"]["blocked_tags"] if t and t.strip()]
+    if blocked_tags:
+        print(f"[屏蔽] 生效的屏蔽标签：{blocked_tags}")
+    manual = normalize_boost(cfg["recommend"])
+    auto = load_auto_boost(auto_boost_path)
+    boost_map = {**auto, **manual}  # 手动配置覆盖同名的自动权重
+    if boost_map:
+        origin = f"手动覆盖：{manual}" if manual else "全部来自自动调权（tune_boost.py）"
+        print(f"[高价值标签] 生效 {len(boost_map)} 条（{origin}）")
+
+    conn = db.connect(db_path)
+    run_id = db.new_run_id()  # 本次推荐运行批次号，随首次入库写入 novels.run_id
+    series_likes = db.series_like_counts(conn)
+    shown, blocked_list, new_count = score_feed(
+        conn, feed, model, blocked_tags, boost_map,
+        feed_aging_days=float(cfg["collect"].get("feed_aging_days", 7)),
+        series_likes=series_likes, run_id=run_id,
+    )
+    # 顺带做老化转正：窗口内未标注的作品到期后转为负样本
+    aged = db.age_unlabeled(conn, {
+        "recommended_recent": float(cfg["collect"].get("feed_aging_days", 7)),
+        "follow_recent": float(cfg["collect"].get("follow_aging_days", 7)),
+        "new_recent": float(cfg["collect"].get("feed_aging_days", 7)),
+    })
+    if aged:
+        print(f"[老化] {aged} 部过窗未标注作品已转为负样本，下次训练生效")
+
+    # ---- 订阅标签：喜欢的标签的新作，单独成一个区块推荐 ----
+    sub_items = []
+    scfg = cfg.get("subscribe") or {}
+    if scfg.get("enabled", False):
+        import subscribe
+        train_top = subscribe.read_train_top()
+        tags = subscribe.resolve_tags(scfg, auto, train_top["tags"],
+                                      train_top["taste_tags"])
+        if tags:
+            print(f"[订阅] 生效标签：{tags}")
+            if client is not None:
+                crawled = subscribe.crawl_new(conn, client, cfg, tags, run_id=run_id)
+                print(f"[订阅] 新抓取 {crawled} 部")
+            sub_items = subscribe.score_and_render_items(
+                conn, model, blocked_tags, boost_map)
+            print(f"[订阅] 本次推荐 {len(sub_items)} 部订阅新作")
+        else:
+            print("[订阅] 未配置订阅标签（subscribe.tags 或 auto_from_boost）")
+    conn.close()
+
+    pool = [i for i in shown if i["score"] >= float(cfg["recommend"]["min_score"])]
+    pool.sort(key=lambda i: -i["score"])
+
+    dcfg = cfg["recommend"]
+    if dcfg.get("diversity", True):
+        shown = apply_diversity(pool, int(dcfg.get("top_n", 50)),
+                                float(dcfg.get("mmr_lambda", 0.7)),
+                                int(dcfg.get("max_per_author", 2)))
+    else:
+        shown = pool[: int(dcfg.get("top_n", 50))]
+
+    pool_scores = [i["score"] for i in pool]
+    for rank, it in enumerate(shown, 1):
+        it["rank"] = rank
+        it["tier"] = tier_for(it["score"], pool_scores)
+        it["pool_total"] = len(pool)
+        better = sum(1 for x in pool_scores if x > it["score"])
+        it["beat_pct"] = int(round(100 * (len(pool) - better) / len(pool))) if pool else 0
+    blocked_list.sort(key=lambda i: -i["score"])
+
+    meta = model.get("meta", {})
+    auc = meta.get("temporal_auc") or meta.get("cv_auc")
+    auc_detail = None
+    if meta.get("model") == "two_tower" and meta.get("quality_auc") is not None:
+        auc_detail = (f"质量塔 {meta['quality_auc']:.3f} ｜ "
+                      f"口味塔 {meta['taste_auc']:.3f}")
+    html = render_report(cfg, shown, blocked_list, new_count, auc, sub_items,
+                         auc_detail)
+    out_path = settings.report_path(cfg)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html, encoding="utf-8")
+
+    print(f"[完成] 本次新评分 {new_count} 部 ｜ 屏蔽 {len(blocked_list)} 部 ｜ 展示 {len(shown)} 部")
+    print(f"[完成] 报告已生成：{out_path}")
+    if open_browser is None:
+        open_browser = bool(cfg["output"]["open_browser"])
+    if open_browser and new_count + len(blocked_list) > 0:
+        use_server = bool(cfg["output"].get("local_server", True))
+        if interactive and use_server:
+            # 交互模式：起本地服务器（👍/👎 打分、插件曝光上报、手机远程访问），Ctrl+C 停止
+            from server import serve_blocking, access_urls
+            port = int(cfg["output"].get("serve_port", 8765))
+            print("[提示] 报告中的 👍/👎 打分需要在本地服务器模式下才能保存")
+            urls = access_urls(port)
+            for u in urls:
+                print(f"[访问地址] {u}")
+            try:
+                webbrowser.open(urls[0])
+            except Exception:
+                pass
+            serve_blocking(port, db_path=db_path, report_path=out_path)
+            return {"new": new_count, "blocked": len(blocked_list), "shown": len(shown)}
+        try:
+            webbrowser.open(out_path.as_uri())
+        except Exception:
+            pass
+    return {"new": new_count, "blocked": len(blocked_list), "shown": len(shown)}
+
+
+if __name__ == "__main__":
+    main()

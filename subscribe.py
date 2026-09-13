@@ -1,0 +1,166 @@
+"""订阅标签：把"你喜欢的标签"在一段时间内（默认上次抓取之后）的全部新作
+抓回来、打分，在报告里单独成一个区块推荐。
+
+与主推荐流的区别：
+  - 来源是标签精确搜索（你主动圈定的口味），不是 Pixiv 推荐算法
+  - 抓回来的作品 label=NULL（source=subscription）：它们是主动抓取的候选，
+    不是"曝光后未收藏"，因此**不参与训练、不会被老化窗口转负**；
+    你之后收藏/打分时才变成正式样本
+  - 抓取增量按标签记录游标（tag_crawls 表），每次只抓上次之后的新作
+"""
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from core import db
+
+
+def read_train_top(path=None):
+    """读取 train.py 写入的订阅源标签（data/train_top_tags.json）。
+
+    返回 {"tags": [...], "taste_tags": [...]}：tags 是 train 输出的口味标签
+    （高价值候选 + 口味画像标签，受 from_train 截断），taste_tags 是口味画像
+    （口味塔）的正向标签前 N 名（仅标签特征）。老版本 JSON 没有 taste_tags
+    字段，按空列表处理。
+    """
+    import json
+    from core import settings
+    p = Path(path) if path else settings.DATA_DIR / "train_top_tags.json"
+    out = {"tags": [], "taste_tags": []}
+    if not p.exists():
+        return out
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for key in ("tags", "taste_tags"):
+                out[key] = [str(t).strip() for t in (data.get(key) or [])
+                            if str(t).strip()]
+    except Exception:
+        return out
+    return out
+
+
+def resolve_tags(sub_cfg, auto_boost, train_tags=None, taste_tags=None):
+    """订阅标签 = 手动 tags + 自动调权 top N（过 min_factor）+ train 输出前 N
+    + 口味画像（口味塔）正向标签前 N。
+
+    四个来源按此顺序合并去重（手动 > 自动调权 > train 输出 > 口味画像标签）。
+    """
+    tags = []
+    for t in (sub_cfg.get("tags") or []):
+        t = str(t).strip()
+        if t and t not in tags:
+            tags.append(t)
+    n_auto = int(sub_cfg.get("auto_from_boost") or 0)
+    if n_auto > 0 and auto_boost:
+        min_factor = float(sub_cfg.get("min_factor", 1.3))
+        added = 0
+        for t, f in sorted(auto_boost.items(), key=lambda kv: -kv[1]):
+            if added >= n_auto:
+                break
+            if f < min_factor or t in tags:
+                continue
+            tags.append(t)
+            added += 1
+    n_train = int(sub_cfg.get("from_train", 5) or 0)
+    added = 0
+    for t in (train_tags or []):
+        if added >= n_train:
+            break
+        if t in tags:
+            continue
+        tags.append(t)
+        added += 1
+    n_taste = int(sub_cfg.get("from_taste", 10) or 0)
+    added = 0
+    for t in (taste_tags or []):
+        if added >= n_taste:
+            break
+        if t in tags:
+            continue
+        tags.append(t)
+        added += 1
+    return tags
+
+
+def crawl_new(conn, client, cfg, tags, run_id=None):
+    """按标签增量抓取新作（上次抓取之后 / 首次回看 first_days 天）。
+
+    作品以 label=NULL、source=subscription 入库。返回抓取数量。
+    run_id 记录本次运行批次（首次入库时写入）。
+    """
+    scfg = cfg.get("subscribe") or {}
+    today = datetime.now().date()
+    first_days = int(scfg.get("first_days", 30))
+    max_pages = int(scfg.get("max_pages_per_tag", 2))
+    crawled = 0
+    for tag in tags:
+        last = db.get_tag_last_crawl(conn, tag)
+        if last:
+            start = datetime.fromisoformat(last).date().isoformat()
+        else:
+            start = (today - timedelta(days=first_days)).isoformat()
+        end = today.isoformat()
+        count = 0
+        for n in client.search_novels(
+                tag, max_pages=max_pages, sort="date_desc",
+                search_target="exact_match_for_tags",
+                start_date=start, end_date=end):
+            label = 1 if n.get("is_bookmarked") else None
+            db.upsert_novel(conn, n, label=label,
+                            label_source="bookmark_feed" if label == 1
+                            else "subscription", run_id=run_id)
+            count += 1
+        # 只有确实抓到作品才推进游标：搜索失败（网络异常被内部吞掉）时
+        # 不推进，避免下次漏抓这段窗口
+        if count > 0:
+            db.set_tag_last_crawl(conn, tag,
+                                  datetime.now().isoformat(timespec="seconds"))
+        crawled += count
+        print(f"[订阅] 「{tag}」{start} ~ {end}：抓到 {count} 部")
+    return crawled
+
+
+def score_and_render_items(conn, model, blocked_tags, boost_map):
+    """给未评分的订阅作品打分，返回按分数降序、过滤屏蔽后的展示项。"""
+    import json
+
+    from core import features
+    from recommend import to_item, apply_boost, tier_for
+
+    boost_map = boost_map or {}
+
+    rows = conn.execute(
+        """SELECT n.* FROM novels n LEFT JOIN scores s ON s.novel_id = n.novel_id
+           WHERE n.label_source = 'subscription' AND s.novel_id IS NULL"""
+    ).fetchall()
+    if not rows:
+        return []
+
+    recs = [dict(r) for r in rows]
+    probs = features.score_records(model, recs, series_likes=db.series_like_counts(conn))
+
+    items = []
+    for rec, raw in zip(recs, probs):
+        score = float(raw)
+        tag_set = json.loads(rec["tags"]) if rec["tags"] else []
+        matched = [t for t in blocked_tags if t in tag_set]
+        matched_boost = [t for t in tag_set if t in boost_map]
+        if matched_boost:
+            score = apply_boost(score, boost_map, matched_boost)
+        db.record_score(conn, rec["novel_id"], score, matched)
+        if matched or rec.get("label") == 1:
+            continue  # 屏蔽的不展示；已收藏的不需要推荐
+        item = to_item(rec, score, matched)
+        item["boost_tags"] = matched_boost
+        item["boosted"] = bool(matched_boost)
+        items.append(item)
+    conn.commit()
+
+    items.sort(key=lambda i: -i["score"])
+    pool_scores = [i["score"] for i in items]
+    for it in items:
+        it["tier"] = tier_for(it["score"], pool_scores)
+        better = sum(1 for x in pool_scores if x > it["score"])
+        it["beat_pct"] = int(round(100 * (len(pool_scores) - better) / len(pool_scores))) \
+            if pool_scores else 0
+    return items

@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Pixiv 小说口味采集器",
+  "version": "1.1",
+  "description": "把你在 pixiv 页面上看到过的小说（含推荐里看到标题但没点开的）上报给本地口味模型。默认关闭，需手动开启。",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "小说口味采集开关"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.pixiv.net/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
