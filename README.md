@@ -91,7 +91,7 @@ python get_token.py --code 刚复制的code
 | `collect.title_skip_aging_days` | 插件曝光转为弱负样本的老化窗口（默认 3 天）|
 | `train.negative_weights` | 各来源样本的训练权重（PU 式降权 + 👎/🚫 严重度），见「标签语义」|
 | `train.model` | `two_tower`（默认，质量塔+口味塔）/ `logreg` / `lightgbm`（需 `pip install lightgbm`）|
-| `web.phpsessid` | 网页版 Cookie，启用阅读历史通道（Premium），见「反馈闭环」|
+| `web.phpsessid` | 网页版 Cookie，启用阅读历史通道（Premium）与报告「稍后再看」，见「反馈闭环」|
 | `recommend.pages` | 每次运行拉多少页推荐流（每页约 30 部）|
 | `recommend.top_n` / `min_score` | 报告展示条数 / 分数阈值（0~1）|
 | `subscribe.tags` / `auto_from_boost` / `from_train` / `from_taste` | **订阅标签**：手动列表 + 自动调权 top N + train 口味前 N + 口味画像（口味塔）标签前 N，见「订阅标签」 |
@@ -222,12 +222,18 @@ Pixiv 是日本平台，推荐流、全站新作与标签搜索都会混入大�
   或单独 `python server.py` 常驻
 
 **🔖 稍后再看**：卡片上的 🔖 按钮把作品加入 pixiv 官方「标记」（marker，
-即 pixiv 端的稍后再读暂存，**不是书签**）。它只写入 pixiv，不产生任何本地
-训练样本——读完觉得喜欢请收藏或点 👍。首次点击时本地服务器会用 refresh_token
-登录 App API 并复用登录；refresh_token 失效会弹窗提示重新获取。
+即 pixiv 端的稍后再读列表，**不是书签**）。它只写入 pixiv，不产生任何本地
+训练样本——读完觉得喜欢请收藏或点 👍。
+
+标记走网页版接口（官方前端同款 `rpc_marker.php`；App API 的小说标记端点已
+废弃），因此需要 `web.phpsessid`：浏览器登录 pixiv 后 F12 → Application →
+Cookies → 复制 `PHPSESSID` 填入 config（与「已读未收藏」通道共用）。未配置
+时点击会弹窗提示；Cookie 失效同样弹窗，重新抓取填入即可。
 
 **手机远程打分**：`output.listen` 默认 `"lan"`，同一 Wi-Fi 下的手机/平板可直接打开
-启动输出里的局域网地址（形如 `http://192.168.x.x:8765/?token=...`）打分。
+启动输出里的局域网地址（形如 `http://192.168.x.x:8765/?token=...`）打分，
+或用启动时打印的终端二维码扫码打开（依赖可选包 `qrcode`，未安装则只显示地址并
+给出安装提示；二维码按深色背景终端渲染，浅色主题下可能需要反色才能扫）。
 所有内容接口都带 token 鉴权（自动生成于 `data/remote_token`），局域网内其他人
 无法访问；只想本机使用可改为 `"localhost"`。首次运行 Windows 防火墙可能弹窗，请允许。
 
@@ -406,7 +412,7 @@ pixiv-novel-recommender/
 │   ├── features.py    # 特征管道 + 两塔 scorer
 │   ├── langfilter.py  # 中文语言过滤
 │   ├── pixiv_client.py# Pixiv App API 封装（登录/限速/分页迭代）
-│   ├── web_client.py  # 网页版 ajax 客户端（PHPSESSID，阅读历史）
+│   ├── web_client.py  # 网页版 ajax 客户端（PHPSESSID，阅读历史 + 🔖 标记）
 │   └── report.html.j2 # 报告模板（含打分 / 🔖 稍后再看按钮）
 ├── extension/         # 浏览器插件：上报"看到过"的作品
 └── data/              # pixiv.db / model.joblib / auto_boost.yaml / report.html（运行后生成）

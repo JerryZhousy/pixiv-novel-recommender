@@ -604,25 +604,70 @@ def main():
         print(f"{PASS_MARK} 简单负样本：自动补充高频通用标签为检索词"
               "（中性带+支持度下限+确定性；心头好/讨厌词/徽章/屏蔽名均排除）")
 
-        # ---- 3.48 稍后再看：marker_add 走 marker/add 端点（不联网）----
-        marker_calls = []
+        # ---- 3.48 稍后再看：web_client.marker_add 走网页版 rpc_marker.php（不联网）----
+        from core import web_client
 
-        def fake_marker(method, url, headers=None, params=None, data=None,
-                        req_auth=True):
-            marker_calls.append({"method": method, "url": url,
-                                 "data": dict(data or {}), "req_auth": req_auth})
-            return {}
+        class _FakeJar:
+            def __init__(self):
+                self._d = {}
+            def set(self, k, v, domain=None):
+                self._d[k] = v
+            def get(self, k, default=None):
+                return self._d.get(k, default)
 
-        c.api.no_auth_requests_call = fake_marker
-        c.api.parse_result = lambda r: r
-        res = c.marker_add(99999)
-        m = marker_calls[0]
-        assert m["url"] == c.api.hosts + "/v1/novel/marker/add" \
-            and m["method"] == "POST" and m["data"] == {"illust_id": 99999} \
-            and m["req_auth"], f"marker_add 请求参数错误: {m}"
-        assert res == {}, "marker_add 应透传 parse_result 结果"
-        print(f"{PASS_MARK} 稍后再看：marker_add 走 POST /v1/novel/marker/add"
-              "（illust_id 传小说 id）")
+        class _FakeResp:
+            def __init__(self, status, text):
+                self.status_code, self.text = status, text
+            def json(self):
+                return json.loads(self.text)
+
+        class _FakeSession:
+            def __init__(self):
+                self.cookies = _FakeJar()
+                self.proxies = {}
+                self.posts = []
+            def get(self, url, **kw):
+                return _FakeResp(200, '{"csrfToken":"tok:abc123"}')
+            def post(self, url, data=None, headers=None, timeout=None):
+                self.posts.append({"url": url, "data": dict(data or {}),
+                                   "headers": dict(headers or {})})
+                return _FakeResp(200, '{"error":false,"page":1}')
+
+        fake_sess = _FakeSession()
+        orig_session = web_client.requests.Session
+        orig_sleep = web_client.time.sleep
+        web_client.requests.Session = lambda: fake_sess
+        web_client.time.sleep = lambda s: None
+        try:
+            res = web_client.marker_add("sessid-x", 99999, user_id=88)
+        finally:
+            web_client.requests.Session = orig_session
+            web_client.time.sleep = orig_sleep
+        assert fake_sess.cookies.get("PHPSESSID") == "sessid-x", "PHPSESSID 未写入会话"
+        p = fake_sess.posts[0]
+        assert p["url"] == web_client.MARKER_URL \
+            and p["data"] == {"mode": "save", "i_id": 99999, "u_id": 88, "page": 1}, \
+            f"rpc_marker.php 表单参数错误（page=1 添加）: {p}"
+        assert p["headers"].get("x-csrf-token") == "tok:abc123", \
+            f"缺少 x-csrf-token（应从登录页提取）: {p['headers']}"
+        assert p["headers"].get("x-user-id") == "88", f"缺少 x-user-id: {p['headers']}"
+        assert res.get("error") is False, f"成功响应应原样返回: {res}"
+
+        class _FailSession(_FakeSession):
+            def post(self, url, **kw):
+                return _FakeResp(400, '{"error":true,"message":"请重新登录"}')
+
+        fs2 = _FailSession()
+        web_client.requests.Session = lambda: fs2
+        web_client.time.sleep = lambda s: None
+        try:
+            res2 = web_client.marker_add("sessid-x", 99999, user_id=88, page=0)
+        finally:
+            web_client.requests.Session = orig_session
+            web_client.time.sleep = orig_sleep
+        assert res2 is None, "pixiv 报错/登录失效时应返回 None"
+        print(f"{PASS_MARK} 稍后再看：marker_add 走 POST /novel/rpc_marker.php"
+              "（page=1 添加 / 0 删除，x-csrf-token 自动提取）")
 
         # ---- 3.47b 语言过滤：抓取只保留中文作品 ----
         from core.langfilter import is_chinese, keep_novel
@@ -724,6 +769,20 @@ def main():
         assert served.get("ok") and st_srv["new"] == 1, \
             f"交互模式未启动反馈服务器: served={served}, stats={st_srv}"
         print(f"{PASS_MARK} recommend 交互模式：feed 未注入时正确启动反馈服务器")
+
+        # ---- 3.48b 局域网地址终端二维码（可选依赖 qrcode，未装则优雅跳过）----
+        qr = srv_mod.qr_text("http://192.168.1.5:8765/?token=abc123")
+        if qr is None:
+            print(f"{PASS_MARK} 二维码：未安装 qrcode 时返回 None（由调用方打印安装提示）")
+        else:
+            lines = [ln for ln in qr.splitlines() if ln.strip()]
+            chars = {c for ln in lines for c in ln.strip()}
+            assert chars <= {"█", " ", "▀", "▄"}, f"二维码出现异常字符: {chars}"
+            assert len(lines) >= 15 and any("▀" in ln or "▄" in ln for ln in lines), \
+                f"二维码应为半块字符渲染的多行输出: {len(lines)} 行"
+            # 静区（边框）必须是浅色模块：invert=True 首行全为 █（前景色=深色终端的浅色）
+            assert set(lines[0].strip()) == {"█"}, f"二维码静区极性错误: {lines[0]!r}"
+            print(f"{PASS_MARK} 二维码：局域网地址渲染为终端半块字符（未装 qrcode 则优雅跳过）")
 
         # ---- 3.5 高价值标签（boost_tags）----
         from recommend import apply_boost, normalize_boost

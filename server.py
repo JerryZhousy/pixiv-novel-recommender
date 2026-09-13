@@ -11,10 +11,12 @@
 
 访问控制：所有内容接口都要 token（首次启动自动生成，存于 data/remote_token）。
 output.listen 配置为 "lan" 时监听 0.0.0.0，手机/局域网设备可通过
-http://<电脑IP>:<端口>/?token=... 远程打分；"localhost" 则仅本机可访问。
+http://<电脑IP>:<端口>/?token=... 远程打分（启动输出附扫码二维码，可选依赖
+qrcode）；"localhost" 则仅本机可访问。访问地址只在启动横幅里打印一次。
 
 用法：python server.py 常驻；或由 recommend.py 在生成报告后自动启动。
 """
+import io
 import json
 import secrets
 import threading
@@ -22,40 +24,44 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from core import db, pixiv_client, settings
+from core import db, pixiv_client, settings, web_client
 
 
-# 「稍后再看」的 pixiv 客户端：报告页里唯一需要联网的端点，首次点击时才登录
+# 「稍后再看」走网页版 rpc_marker.php（官方唯一存活的小说标记写接口；
+# App API 的 marker 路由已废弃，恒回 Invalid request）。需要网页版登录 Cookie。
 _marker_lock = threading.Lock()
-_marker_client = None
+_marker_uid = None
 
 
-def _get_marker_client():
-    """懒加载并缓存用于加 marker 的 PixivClient（服务器常驻时复用同一登录）。"""
-    global _marker_client
+def _get_marker_uid():
+    """首次点击时用 refresh_token 登录一次 App API，取当前账号 user_id 并缓存。"""
+    global _marker_uid
     with _marker_lock:
-        if _marker_client is None:
-            c = pixiv_client.PixivClient(settings.load_config())
-            c.login()
-            _marker_client = c
-        return _marker_client
+        if _marker_uid is None:
+            res = pixiv_client.PixivClient(settings.load_config()).login()
+            try:
+                _marker_uid = int(res.user.id)
+            except Exception:
+                raise SystemExit(
+                    "[终止] 无法从 token 自动获取 user_id，请在 config.yaml 手动填写")
+        return _marker_uid
 
 
 def _marker_novel(novel_id):
-    """给小说加 marker；网络/token 类错误时重建客户端重试一次。
-
-    App API access_token 约 1 小时过期，重登即可续。SystemExit
-    （refresh_token 缺失/失效的友好提示）原样抛给调用方展示。
-    """
-    global _marker_client
-    try:
-        return _get_marker_client().marker_add(novel_id)
-    except SystemExit:
-        raise
-    except Exception:
-        with _marker_lock:
-            _marker_client = None
-        return _get_marker_client().marker_add(novel_id)
+    """给小说加 marker。SystemExit（缺配置的友好提示）原样抛给调用方展示。"""
+    cfg = settings.load_config()
+    phpsessid = (cfg.get("web") or {}).get("phpsessid", "").strip()
+    if not phpsessid:
+        raise SystemExit(
+            "稍后再看需要在 config.yaml 的 web.phpsessid 填入网页版 Cookie"
+            "（浏览器登录 pixiv 后 F12 → Application → Cookies 复制，"
+            "见 README「反馈闭环」章节），填好后重启服务器")
+    uid = _get_marker_uid()
+    res = web_client.marker_add(phpsessid, novel_id, user_id=uid,
+                                proxy=(cfg.get("proxy") or "").strip())
+    if res is None:
+        raise RuntimeError("pixiv 标记失败（phpsessid 可能失效，详见服务器日志）")
+    return res
 
 
 def _load_token():
@@ -88,14 +94,29 @@ def lan_ip():
 
 
 def access_urls(port=None):
-    """打印用的访问地址列表（含 token）。"""
+    """打印/打开用的访问地址列表（含 token）；listen=lan 时第 2 个是局域网地址。"""
     cfg = settings.load_config()
     port = int(port or cfg["output"].get("serve_port", 8765))
     token = _load_token()
     urls = [f"http://127.0.0.1:{port}/?token={token}"]
     if (cfg["output"].get("listen") or "localhost").lower() == "lan":
-        urls.append(f"http://{lan_ip()}:{port}/?token={token}  ← 手机/局域网设备用这个")
+        urls.append(f"http://{lan_ip()}:{port}/?token={token}")
     return urls
+
+
+def qr_text(url):
+    """地址的终端二维码（半块字符）；未安装可选依赖 qrcode 时返回 None。"""
+    try:
+        import qrcode
+    except ImportError:
+        return None
+    qr = qrcode.QRCode(border=2)
+    qr.add_data(url)
+    qr.make()
+    buf = io.StringIO()
+    # invert=True：浅色模块用前景色渲染——深色背景的终端（默认主题）里才是黑模块配白底
+    qr.print_ascii(out=buf, invert=True)
+    return buf.getvalue().replace("\xa0", " ")
 
 
 def make_server(port=None, db_path=None, report_path=None):
@@ -221,12 +242,27 @@ def make_server(port=None, db_path=None, report_path=None):
     return ThreadingHTTPServer((host, port), Handler)
 
 
-def serve_blocking(port=None, db_path=None, report_path=None):
+def start_server(port=None, db_path=None, report_path=None):
+    """创建服务器并打印启动横幅（访问地址/二维码只在这里打印一次）。返回 httpd。"""
     httpd = make_server(port, db_path, report_path)
-    print(f"[反馈服务器] 监听 {httpd.server_address[0]}:{httpd.server_address[1]}（Ctrl+C 停止）")
-    for u in access_urls(httpd.server_address[1]):
-        print(f"[反馈服务器]   {u}")
-    print("[反馈服务器] 手机打分需同一局域网；首次运行 Windows 防火墙可能弹窗，请允许")
+    print(f"[反馈服务器] 监听 {httpd.server_address[0]}:{httpd.server_address[1]}"
+          f"（Ctrl+C 停止）")
+    urls = access_urls(httpd.server_address[1])
+    print(f"[反馈服务器]   本机打分：{urls[0]}")
+    if len(urls) > 1:
+        print(f"[反馈服务器]   手机/局域网打分：{urls[1]}"
+              f"（需同一 Wi-Fi；首次运行 Windows 防火墙可能弹窗，请允许）")
+        qr = qr_text(urls[1])
+        if qr:
+            print("[反馈服务器]   手机扫码即可打开上述地址：")
+            print(qr.rstrip("\n"))
+        else:
+            print("[反馈服务器]   提示：pip install qrcode 后，这里会显示手机扫码用的二维码")
+    return httpd
+
+
+def serve_blocking(port=None, db_path=None, report_path=None):
+    httpd = start_server(port, db_path, report_path)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

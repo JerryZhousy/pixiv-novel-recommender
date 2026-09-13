@@ -1,4 +1,4 @@
-"""网页版 ajax 客户端（凭 PHPSESSID Cookie）：拉取小说阅读历史。
+"""网页版 ajax 客户端（凭 PHPSESSID Cookie）：拉取小说阅读历史、加入「标记」。
 
 「已读未收藏」是最强的负样本信号之一：你点开读过、却没有收藏。
 阅读历史是 Pixiv Premium 功能（网页 https://www.pixiv.net/history.php?type=novel），
@@ -8,8 +8,13 @@ config 的 web.history_url 即可。
 
 历史记录格式未公开，解析尽量宽容（兼容 body 为列表或含 items/novels 的字典，
 标签/作者字段名两种命名风格都试）。
+
+「标记」（marker，官方的稍后再读）写接口也走网页版：官方前端调用
+POST /novel/rpc_marker.php，带 x-csrf-token（与登录态 tt cookie 同值）。
+App API 的 /v1/novel/marker/add 是残留路由（恒回 Invalid request），不可用。
 """
 import random
+import re
 import time
 
 import requests
@@ -22,6 +27,8 @@ BASE_HEADERS = {
 }
 
 DEFAULT_HISTORY_URL = "https://www.pixiv.net/ajax/novel/history?limit=100&last_id={last_id}"
+
+MARKER_URL = "https://www.pixiv.net/novel/rpc_marker.php"
 
 
 def _norm_novel(item):
@@ -113,3 +120,72 @@ def fetch_read_history(phpsessid, proxy="", url_template=None, max_pages=5,
                 return
         else:
             stale = 0
+
+
+def _fetch_csrf_token(session, headers):
+    """登录态访问首页取 csrf token：优先 tt cookie，兜底从页面内联 JSON 提取。
+
+    官方前端每次写请求都带 x-csrf-token，值与登录后服务器下发的 tt cookie 同值。
+    """
+    home = session.get("https://www.pixiv.net/", headers=headers, timeout=30)
+    token = session.cookies.get("tt") or ""
+    if not token:
+        m = re.search(r'csrfToken["\']?\s*[:=]\s*["\']([0-9a-zA-Z:_-]{10,})', home.text)
+        token = m.group(1) if m else ""
+    return token, home
+
+
+def marker_add(phpsessid, novel_id, user_id=None, proxy="", page=1, verbose=True):
+    """把小说加入 pixiv「标记」（官方稍后再读）。成功返回响应 dict，失败返回 None。
+
+    完整复刻官方前端的调用：POST /novel/rpc_marker.php，
+    表单 mode=save&i_id=<小说id>&u_id=<用户id>&page=<页码>（i_id 是官方的历史遗留
+    拼写，小说也用 i_id），头带 x-csrf-token 与 x-user-id。
+    page 语义按官方约定：0 = 删除书签，>=1 = 添加书签，故本函数默认 1；
+    要撤销标记传 page=0。
+    """
+    s = requests.Session()
+    s.cookies.set("PHPSESSID", phpsessid, domain=".pixiv.net")
+    if proxy:
+        s.proxies = {"http": proxy, "https": proxy}
+    headers = dict(BASE_HEADERS)
+    headers["Referer"] = "https://www.pixiv.net/novel/show.php?id=%d" % int(novel_id)
+    try:
+        token, home = _fetch_csrf_token(s, headers)
+    except Exception as e:
+        if verbose:
+            print(f"[稍后再看] 请求失败：{e}（检查 proxy 与 phpsessid）")
+        return None
+    if home.status_code != 200 or not token:
+        if verbose:
+            print("[稍后再看] 无法获取 csrf token（phpsessid 可能失效，"
+                  "按 README 重新抓取 web.phpsessid）")
+        return None
+    body = {"mode": "save", "i_id": int(novel_id), "page": int(page)}
+    if user_id:
+        body["u_id"] = int(user_id)
+        headers["x-user-id"] = str(int(user_id))
+    headers["x-csrf-token"] = token
+    try:
+        resp = s.post(MARKER_URL, data=body, headers=headers, timeout=30)
+    except Exception as e:
+        if verbose:
+            print(f"[稍后再看] 请求失败：{e}")
+        return None
+    if resp.status_code != 200:
+        if verbose:
+            print(f"[稍后再看] HTTP {resp.status_code}（登录态可能失效，"
+                  "按 README 重新抓取 web.phpsessid）")
+        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        if verbose:
+            print("[稍后再看] 响应不是 JSON（可能被重定向到登录页）")
+        return None
+    if data.get("error"):
+        if verbose:
+            print(f"[稍后再看] pixiv 报错：{data.get('message')}")
+        return None
+    time.sleep(random.uniform(1.0, 2.0))  # 限速底线，与采集通道一致
+    return data

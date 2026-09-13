@@ -172,20 +172,3 @@ class PixivClient:
         yield from self._iter_novel_pages(
             self.api.search_novel, max_pages, fixed=fixed,
             lang_filter=self.only_chinese)
-
-    def marker_add(self, novel_id):
-        """把小说加入 pixiv「标记」（marker，官方的稍后再读，不是书签 bookmark）。
-
-        pixivpy3 3.7.5 没有封装任何小说写接口，故按 illust_bookmark_add 的
-        库内风格走 no_auth_requests_call（自动带 Bearer/iOS UA/代理 host 头）。
-        App API 历史遗留：小说的 marker 端点参数名也沿用 illust_id 传小说 id。
-
-        注意语义：marker 不会被书签采集通道感知，不改变训练标签——
-        它只是 pixiv 端的私人暂存，读完后的正/负样本走向仍由收藏/打分决定。
-        """
-        url = "%s/v1/novel/marker/add" % self.api.hosts
-        r = self.api.no_auth_requests_call("POST", url,
-                                           data={"illust_id": int(novel_id)},
-                                           req_auth=True)
-        self._wait()
-        return self.api.parse_result(r)

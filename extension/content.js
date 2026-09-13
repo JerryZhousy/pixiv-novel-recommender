@@ -1,8 +1,16 @@
 /**
  * Pixiv 小说口味采集器（内容脚本）
  *
- * 作用：在 pixiv 页面上监听所有"小说链接"（/novel/show.php?id=...）进入视口的时刻，
+ * 作用：在 pixiv 页面上判定"小说链接"（/novel/show.php?id=...）**真正进入视口**的时刻，
  * 即"你看到过它"（包括推荐位里看到标题但没点开的作品），批量上报给本地反馈服务器。
+ *
+ * 两个观察者分工：
+ *  - IntersectionObserver：唯一判据。链接有任何部分进入视口才算"看到过"——
+ *    只是被渲染进 DOM、没滚动到的作品不算，避免把"没看到"误记成"看到后跳过"；
+ *  - MutationObserver：pixiv 是 SPA，后续插入 DOM 的新链接交给它发现并纳入
+ *    视口监听；节点被移除时同步解除监听，防止长会话内存累积。
+ *
+ * 同一部作品只记一次曝光（首次进入视口），重复滚过不重复上报。
  *
  * 开关：默认关闭。工具栏图标弹出窗里的开关控制上报（chrome.storage.local.enabled），
  * 切换即时生效，无需刷新页面。
@@ -21,23 +29,40 @@ const SEND_INTERVAL_MS = 30_000;
 
 const NOVEL_LINK_RE = /\/novel\/show\.php\?id=(\d+)/;
 let enabled = false;
-let observer = null;
+let io = null;          // IntersectionObserver：判定"进入视口"
+let domObserver = null; // MutationObserver：发现后续插入的新链接
 let timer = null;
-const seen = new Set();
+const seen = new Set();   // 已记过曝光的作品 id（一次曝光只记一次）
 const pending = new Set();
 
-function collectNovelLinks(root) {
-  if (!enabled) return;
-  const links = (root || document).querySelectorAll('a[href*="/novel/show.php?id="]');
-  for (const a of links) {
-    const m = (a.getAttribute("href") || "").match(NOVEL_LINK_RE);
-    if (!m) continue;
-    const id = m[1];
-    if (!seen.has(id)) {
-      seen.add(id);
-      pending.add(id);
-    }
+function forEachLink(root, fn) {
+  if (root instanceof Element && root.matches('a[href*="/novel/show.php?id="]')) fn(root);
+  if (root.querySelectorAll) {
+    root.querySelectorAll('a[href*="/novel/show.php?id="]').forEach(fn);
   }
+}
+
+function watchLink(a) {
+  if (!io) return;
+  const m = (a.getAttribute("href") || "").match(NOVEL_LINK_RE);
+  if (!m || seen.has(m[1])) return;
+  io.observe(a); // 是否"看到过"由 IntersectionObserver 判定，这里只登记候选
+}
+
+function onIntersect(entries) {
+  for (const e of entries) {
+    if (!e.isIntersecting) continue;
+    io.unobserve(e.target); // 只记首次进入视口
+    const m = (e.target.getAttribute("href") || "").match(NOVEL_LINK_RE);
+    if (!m || seen.has(m[1])) continue;
+    seen.add(m[1]);
+    pending.add(m[1]);
+  }
+}
+
+// 供插件页手动排查用：扫描当前 DOM 里所有小说链接并纳入视口监听
+function scanLinks(root) {
+  forEachLink(root || document, watchLink);
 }
 
 let warnedToken = false;
@@ -71,27 +96,30 @@ function send() {
 }
 
 function start() {
-  if (observer) return; // 已在运行
-  collectNovelLinks(document);
-  observer = new MutationObserver((mutations) => {
+  if (io) return; // 已在运行
+  io = new IntersectionObserver(onIntersect);
+  scanLinks(document); // 页面上已有的链接（含当前视口内的）纳入监听
+  domObserver = new MutationObserver((mutations) => {
     for (const mu of mutations) {
       for (const node of mu.addedNodes) {
-        if (node.nodeType !== Node.ELEMENT_NODE) continue;
-        if (node.matches && node.matches('a[href*="/novel/show.php?id="]')) {
-          collectNovelLinks(node.parentElement || document);
-        } else if (node.querySelectorAll) {
-          collectNovelLinks(node);
+        if (node.nodeType === Node.ELEMENT_NODE) scanLinks(node);
+      }
+      for (const node of mu.removedNodes) {
+        // 被移除的节点解除监听：IntersectionObserver 强引用目标，不解会累积
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          forEachLink(node, (a) => io && io.unobserve(a));
         }
       }
     }
   });
-  observer.observe(document.body, { childList: true, subtree: true });
+  domObserver.observe(document.body, { childList: true, subtree: true });
   timer = setInterval(send, SEND_INTERVAL_MS);
   window.addEventListener("pagehide", send);
 }
 
 function stop() {
-  if (observer) { observer.disconnect(); observer = null; }
+  if (io) { io.disconnect(); io = null; }
+  if (domObserver) { domObserver.disconnect(); domObserver = null; }
   if (timer) { clearInterval(timer); timer = null; }
   pending.clear();
 }

@@ -331,11 +331,9 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
             from server import serve_blocking, access_urls
             port = int(cfg["output"].get("serve_port", 8765))
             print("[提示] 报告中的 👍/👎 打分需要在本地服务器模式下才能保存")
-            urls = access_urls(port)
-            for u in urls:
-                print(f"[访问地址] {u}")
             try:
-                webbrowser.open(urls[0])
+                # 访问地址由 serve_blocking 的启动横幅统一打印，这里只负责打开浏览器
+                webbrowser.open(access_urls(port)[0])
             except Exception:
                 pass
             serve_blocking(port, db_path=db_path, report_path=out_path)
