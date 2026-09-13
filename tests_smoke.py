@@ -730,6 +730,37 @@ def main():
         assert got_seq == [62002], f"日文页不应中断翻页: {got_seq}"
         print(f"{PASS_MARK} 客户端语言过滤：推荐流只留中文（已收藏除外），整页日文不中断翻页")
 
+        # ---- 3.47c 语言过滤跳过明细落盘（人工复核误判用）----
+        from core.langfilter import chinese_only
+        skip_path = tmp / "skipped_lang.json"
+        assert skip_path.exists(), "语言过滤跳过明细文件未生成"
+        works = json.loads(skip_path.read_text(encoding="utf-8"))["works"]
+        by_id = {w["novel_id"]: w for w in works}
+        assert sorted(by_id) == [61002, 61003, 62001], \
+            f"明细应只含被过滤的日文/英文作品: {sorted(by_id)}"
+        w1 = by_id[61002]
+        assert w1["title"] == "ようこそ" and w1["channels"] == ["recommended"] \
+            and w1["times"] == 1 and w1["reason"] \
+            and "show.php?id=61002" in w1["url"], f"明细字段不完整: {w1}"
+        # 同一作品跨通道去重合并（times/channels/runs 累加），不产生重复条目
+        hist_feed = [{"id": 61002, "title": "ようこそ", "caption": "日本語の小説です。"},
+                     {"id": 63001, "title": "テスト", "caption": "日本語の作品です。",
+                      "user": {"id": 7, "name": "作者"}}]
+        assert list(chinese_only(iter(hist_feed), channel="history", run_id="R1")) == [], \
+            "chinese_only 应滤掉日文作品并记明细"
+        works2 = json.loads(skip_path.read_text(encoding="utf-8"))["works"]
+        by_id2 = {w["novel_id"]: w for w in works2}
+        assert sorted(by_id2) == [61002, 61003, 62001, 63001], \
+            f"新作品应新增条目，旧作品应去重: {sorted(by_id2)}"
+        w2 = by_id2[61002]
+        assert w2["times"] == 2 and w2["channels"] == ["history", "recommended"] \
+            and w2["runs"] == ["R1"], f"跨通道去重合并失败: {w2}"
+        assert by_id2[63001]["user_name"] == "作者" \
+            and by_id2[63001]["channels"] == ["history"], \
+            f"新条目字段不完整: {by_id2[63001]}"
+        print(f"{PASS_MARK} 语言过滤跳过明细：落盘 data/skipped_lang.json"
+              "（标题/依据/链接/通道/批次，跨通道去重合并）")
+
         # ---- 3.48 recommend 交互模式应启动反馈服务器（回归：feed 重赋值后仍能识别交互）----
         import webbrowser
         import recommend as rec_mod

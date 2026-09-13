@@ -2,6 +2,9 @@
 config.yaml
 data/
 
+# 语言过滤跳过明细（本地人工复核用，已在 data/ 内，显式声明防 data/ 规则日后收窄）
+data/skipped_lang.json
+
 __pycache__/
 *.pyc
 

@@ -118,7 +118,7 @@ def main(cfg=None, db_path=None):
     cfg = cfg or settings.load_config()
     conn = db.connect(db_path)
     run_id = db.new_run_id()  # 本次采集批次号，随首次入库写入 novels.run_id
-    client = PixivClient(cfg)
+    client = PixivClient(cfg, run_id=run_id)
     client.login()
     state = {"warned": False}
 
@@ -236,7 +236,7 @@ def main(cfg=None, db_path=None):
             delay=(float(cfg.get("request_delay_min", 1.0)),
                    float(cfg.get("request_delay_max", 2.0))))
         if ccfg.get("only_chinese", True):
-            hist_iter = chinese_only(hist_iter)  # 已收藏的不受语言过滤影响
+            hist_iter = chinese_only(hist_iter, run_id=run_id)  # 已收藏的不受语言过滤影响
         for n in hist_iter:
             label = 1 if n.get("is_bookmarked") else 0
             res = db.upsert_novel(conn, n, label=label,
