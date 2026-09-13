@@ -142,3 +142,13 @@ def load_config(path=None):
 def report_path(cfg):
     p = Path(cfg["output"]["report_path"])
     return p if p.is_absolute() else PROJECT_ROOT / p
+
+
+def mobile_report_path(report_path):
+    """同目录的手机版报告路径（report.html → report.mobile.html）。
+
+    由桌面版路径自动派生，不设独立配置键；server.py 对传入的任意
+    report_path 参数也用它派生手机版位置。
+    """
+    p = Path(report_path)
+    return p.with_name(f"{p.stem}.mobile{p.suffix}")

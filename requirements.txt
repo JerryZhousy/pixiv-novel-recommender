@@ -5,7 +5,7 @@ scikit-learn>=1.4
 jinja2>=3.1
 joblib>=1.3
 requests>=2.31
-qrcode>=7.4        # 报告服务器启动时在终端打印手机扫码二维码；未装也能正常跑
+qrcode[pil]>=7.4   # 报告服务器启动时打印终端二维码并生成图片版；未装也能正常跑
 
 # 可选：与逻辑回归对比效果，取消注释后重新 pip install -r requirements.txt
 # lightgbm>=4.0

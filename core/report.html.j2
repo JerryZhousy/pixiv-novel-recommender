@@ -19,7 +19,8 @@
   .badge.series{background:#e8f0fd;color:#1a56b8}
   .badge.r18b{background:#fde8e8;color:#c0392b}
   .badge.boost{background:#fff7e0;color:#b8860b}
-  .fb{margin-top:8px;display:flex;gap:6px;justify-content:flex-end}
+  .fb{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+  .fb button{white-space:nowrap}
   .fb button{font-size:12px;border:1px solid #d8dde5;background:#fff;border-radius:6px;
              padding:3px 10px;cursor:pointer;color:#556}
   .fb button:hover{background:#f0f3f8}
@@ -42,7 +43,7 @@
   .tag{font-size:12px;background:#eef1f6;border-radius:4px;padding:2px 8px;color:#445}
   .tag.r18t{background:#fde8e8;color:#c0392b}
   .stats{font-size:12px;color:#888}
-  .scorebox{width:120px;flex:none;text-align:right}
+  .scorebox{width:150px;flex:none;text-align:right}
   .tier{display:inline-block;font-size:14px;font-weight:700;border-radius:6px;padding:3px 10px}
   .tier.t3{background:#e6f5e9;color:#1a8837}
   .tier.t2{background:#e8f0fd;color:#1a56b8}
@@ -173,86 +174,12 @@
     🔖 稍后再看会把作品加入 pixiv「标记」（官方稍后再读，非书签），
     不直接成为训练样本；读完喜欢请收藏或点 👍。使用前需在 config.yaml
     配置 web.phpsessid（见 README）。<br>
-    所有数据仅保存在本机 data/ 目录。
+    所有数据仅保存在本机 data/ 目录。<br>
+    <a id="moblink" href="#">📱 手机版打分页面</a>（同一份报告，适合手机屏幕的布局）
   </footer>
 </div>
 <script>
-var selAll = document.getElementById('selall');
-if (selAll) {
-  selAll.addEventListener('change', function () {
-    document.querySelectorAll('.selbox').forEach(function (c) { c.checked = selAll.checked; });
-    updateSelCount();
-  });
-}
-document.querySelectorAll('.selbox').forEach(function (c) {
-  c.addEventListener('change', updateSelCount);
-});
-function updateSelCount() {
-  var n = document.querySelectorAll('.selbox:checked').length;
-  var el = document.getElementById('selcount');
-  if (el) el.textContent = '已选 ' + n + ' 部';
-}
-function getSelectedIds() {
-  return Array.prototype.map.call(
-    document.querySelectorAll('.selbox:checked'),
-    function (c) { return parseInt(c.dataset.id, 10); });
-}
-function kindLabel(kind) {
-  return kind === 'like' ? '喜欢' : (kind === 'mid' ? '一般'
-    : (kind === 'dislike' ? '不喜欢' : '不感兴趣'));
-}
-function sendBatch(kind) {
-  var ids = getSelectedIds();
-  if (!ids.length) { alert('请先勾选作品（可勾选顶部"全选"）'); return; }
-  fetch('/api/feedback_batch', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ids: ids, verdict: kind, token: window.FB_TOKEN || '' })
-  }).then(function (r) { return r.json(); }).then(function (d) {
-    if (d && d.ok) {
-      document.querySelectorAll('.selbox:checked').forEach(function (c) { c.checked = false; });
-      updateSelCount();
-      document.getElementById('selcount').textContent =
-        '✔ 已对 ' + d.updated + ' 部作品标记「' + kindLabel(kind) + '」（下次 train.py 生效）';
-    } else { alert('操作失败：' + ((d && d.error) || '未知错误')); }
-  }).catch(function () { alert('批量操作需要通过本地服务器打开（python recommend.py 或 python server.py）'); });
-}
-function sendFb(btn) {
-  var id = btn.dataset.id, v = btn.dataset.v;
-  fetch('/api/feedback', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({novel_id: parseInt(id, 10), verdict: v,
-                          token: window.FB_TOKEN || ''})
-  }).then(function (r) { return r.json(); }).then(function (d) {
-    if (d && d.ok) {
-      var box = btn.parentElement;
-      box.querySelectorAll('button').forEach(function (b) { b.classList.remove('on-like', 'on-dislike', 'on-mid', 'on-ni', 'on-bm'); });
-      btn.classList.add(v === 'like' ? 'on-like' : (v === 'mid' ? 'on-mid' : (v === 'dislike' ? 'on-dislike' : 'on-ni')));
-      btn.textContent = v === 'like' ? '👍 已记录' : (v === 'mid' ? '😐 已记录' : (v === 'dislike' ? '👎 已记录' : '🚫 已记录'));
-    } else { alert('保存失败：' + ((d && d.error) || '未知错误')); }
-  }).catch(function () { alert('打分需要通过本地服务器打开（python recommend.py 或 python server.py）'); });
-}
-function sendLater(btn) {
-  var id = btn.dataset.id;
-  btn.disabled = true;
-  fetch('/api/read_later', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({novel_id: parseInt(id, 10), token: window.FB_TOKEN || ''})
-  }).then(function (r) { return r.json(); }).then(function (d) {
-    if (d && d.ok) {
-      btn.classList.add('on-bm');
-      btn.textContent = '🔖 已标记';
-    } else {
-      btn.disabled = false;
-      alert('稍后再看失败：' + ((d && d.error) || '未知错误'));
-    }
-  }).catch(function () {
-    btn.disabled = false;
-    alert('稍后再看需要通过本地服务器打开（python recommend.py 或 python server.py）');
-  });
-}
+{% include "report.script.j2" %}
 </script>
 </body>
 </html>

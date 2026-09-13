@@ -245,6 +245,19 @@ def main():
             "报告缺少「稍后再看」按钮或其处理函数"
         print(f"{PASS_MARK} 打分+屏蔽+报告：新 {stats['new']} / 屏蔽 {stats['blocked']} / 展示 {stats['shown']}")
 
+        # 手机版报告：与电脑版同一份数据的触屏布局（server.py /m 路由与启动二维码指向它）
+        mreport = (tmp / "report.mobile.html").read_text(encoding="utf-8")
+        assert 'name="viewport"' in mreport, "手机版报告缺少 viewport meta"
+        assert "手机版" in mreport and "sendFb" in mreport and "sendLater" in mreport, \
+            "手机版报告缺少打分按钮或共享脚本"
+        assert 'id="desklink"' in mreport and 'id="moblink"' not in mreport, \
+            "手机版页脚应链去电脑版，而不是再链自己"
+        mmain = mreport.split("<details>")[0]  # 正文（折叠的屏蔽明细之前）
+        assert "测试小说30001" in mmain and "测试小说30003" not in mmain, \
+            "手机版报告正文与电脑版数据不一致"
+        assert "测试小说30003" in mreport, "手机版屏蔽明细折叠区缺失"
+        print(f"{PASS_MARK} 手机版报告：viewport/触屏打分按钮齐备，数据与电脑版一致")
+
         # 屏蔽记录已入库（含命中标签）
         row = conn.execute(
             "SELECT blocked, blocked_by FROM scores WHERE novel_id=30003").fetchone()
@@ -418,14 +431,46 @@ def main():
             finally:
                 srv._marker_novel = orig_marker
 
+            # 内部异常（如数据库被占用）→ 500 JSON 而不是断开连接，
+            # 页面才能显示真实原因而不是误报"需要通过本地服务器打开"
+            def _db_boom(*a, **k):
+                raise RuntimeError("database is locked (smoke)")
+
+            orig_rf = srv.db.record_feedback
+            srv.db.record_feedback = _db_boom
+            try:
+                try:
+                    _post("/api/feedback", {"novel_id": 30005, "verdict": "like",
+                                            "token": token})
+                    assert False, "内部异常应返回 500"
+                except urllib.error.HTTPError as e:
+                    assert e.code == 500, f"内部异常应 500: {e.code}"
+                    assert "服务器内部错误" in e.read().decode("utf-8"), \
+                        "500 响应应带 JSON 错误说明"
+            finally:
+                srv.db.record_feedback = orig_rf
+
             # 带 token 读报告，且页面注入了打分令牌
             html_srv = urllib.request.urlopen(
                 f"http://127.0.0.1:{port}/?token={token}").read().decode("utf-8")
             assert "sendFb" in html_srv and "测试小说" in html_srv, "服务器返回的报告异常"
             assert "window.FB_TOKEN" in html_srv, "报告未注入打分令牌"
+
+            # 手机版路由 /m：同样的 token 鉴权与令牌注入，返回的是触屏布局
+            html_m = urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/m?token={token}").read().decode("utf-8")
+            assert 'name="viewport"' in html_m and "测试小说" in html_m, \
+                "/m 未返回手机版报告"
+            assert "window.FB_TOKEN" in html_m, "/m 未注入打分令牌"
+            assert 'id="desklink"' in html_m, "/m 页面缺少电脑版互跳链接"
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/m")
+                assert False, "无 token 访问 /m 应被拒绝"
+            except urllib.error.HTTPError as e:
+                assert e.code == 403, f"无 token 访问 /m 应 403: {e.code}"
         finally:
             httpd.shutdown()
-        print(f"{PASS_MARK} 反馈服务器：token 鉴权 / 打分 / 曝光上报 / 报告页全部可用")
+        print(f"{PASS_MARK} 反馈服务器：token 鉴权 / 打分 / 曝光上报 / 异常转 500 / 电脑版+手机版报告页全部可用")
 
         # ---- 3.46 订阅标签：增量抓取 + 独立区块推荐 ----
         import subscribe
@@ -814,6 +859,17 @@ def main():
             # 静区（边框）必须是浅色模块：invert=True 首行全为 █（前景色=深色终端的浅色）
             assert set(lines[0].strip()) == {"█"}, f"二维码静区极性错误: {lines[0]!r}"
             print(f"{PASS_MARK} 二维码：局域网地址渲染为终端半块字符（未装 qrcode 则优雅跳过）")
+
+        # ---- 3.48c 图片二维码：生成 PNG（打开查看器由启动横幅负责，测试不弹窗）----
+        img_path = srv_mod.qr_image("http://192.168.1.5:8765/m?token=abc123")
+        if img_path is None:
+            print(f"{PASS_MARK} 图片二维码：依赖缺失时返回 None，不影响服务器启动")
+        else:
+            assert img_path.parent == settings.DATA_DIR and img_path.name == "report_qr.png", \
+                f"图片应存到 data/report_qr.png: {img_path}"
+            assert img_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", \
+                f"生成的不是 PNG 文件: {img_path}"
+            print(f"{PASS_MARK} 图片二维码：data/report_qr.png 生成 PNG，启动时自动用图片查看器打开")
 
         # ---- 3.5 高价值标签（boost_tags）----
         from recommend import apply_boost, normalize_boost

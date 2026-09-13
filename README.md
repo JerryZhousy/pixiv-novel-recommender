@@ -236,8 +236,14 @@ Cookies → 复制 `PHPSESSID` 填入 config（与「已读未收藏」通道共
 启动输出里的局域网地址（形如 `http://192.168.x.x:8765/?token=...`）打分，
 或用启动时打印的终端二维码扫码打开（依赖可选包 `qrcode`，未安装则只显示地址并
 给出安装提示；二维码按深色背景终端渲染，浅色主题下可能需要反色才能扫）。
-所有内容接口都带 token 鉴权（自动生成于 `data/remote_token`），局域网内其他人
-无法访问；只想本机使用可改为 `"localhost"`。首次运行 Windows 防火墙可能弹窗，请允许。
+启动时还会把同一二维码存成 `data/report_qr.png`（黑码白底）并自动用系统图片
+查看器打开，屏幕共享/换设备时更方便扫。
+二维码指向**手机版打分页面**（地址为 `/m?token=...`）——与电脑端网页分开的一套
+触屏布局：纵向卡片、大号打分按钮、底部固定批量操作栏；手机上也可以手动把地址里的
+`/` 改成 `/m` 切换。电脑上照常打开 `/?token=...`（电脑版布局），两版数据完全相同，
+页脚可互相跳转。所有内容接口都带 token 鉴权（自动生成于 `data/remote_token`），
+局域网内其他人无法访问；只想本机使用可改为 `"localhost"`。首次运行 Windows
+防火墙可能弹窗，请允许。
 
 ### 📖 已读未收藏（负样本④，需要 Premium）
 
@@ -392,8 +398,11 @@ Linux / macOS（crontab -e）：
   慢慢积累，刚启用时一两天内属正常现象。
 - **阅读历史通道拉不到数据**：该功能是 Pixiv Premium 专有；确认账号有 Premium、
   `PHPSESSID` 未过期，并按「反馈闭环」一节抓包核对 `web.history_url`。
-- **报告里点 👍/👎 提示需要本地服务器**：用 `python recommend.py`（默认服务器模式）
-  或 `python server.py` 打开报告，而不是直接双击 report.html 文件。
+- **报告里点 👍/👎 提示打分失败**：先看弹窗里的具体原因。提示"无法连接本地服务器"
+  多半是服务器已停止（页面还开着，但运行它的终端被关掉/电脑睡眠了）——重新运行
+  `python recommend.py`（默认服务器模式）或 `python server.py`，手机上刷新页面再打分；
+  直接双击 report.html 打开的页面（`file://`）同样无法打分。手机端请用启动横幅打印的
+  带 token 局域网地址（或扫码）打开；若显示的是其它错误信息，按提示检查服务器控制台输出。
 
 ## 目录结构
 
@@ -415,9 +424,13 @@ pixiv-novel-recommender/
 │   ├── langfilter.py  # 中文语言过滤
 │   ├── pixiv_client.py# Pixiv App API 封装（登录/限速/分页迭代）
 │   ├── web_client.py  # 网页版 ajax 客户端（PHPSESSID，阅读历史 + 🔖 标记）
-│   └── report.html.j2 # 报告模板（含打分 / 🔖 稍后再看按钮）
+│   ├── report.html.j2     # 电脑版报告模板（含打分 / 🔖 稍后再看按钮）
+│   ├── report.mobile.html.j2 # 手机版报告模板（触屏布局，同一份数据）
+│   └── report.script.j2   # 两版共用的打分脚本（jinja include 进两个模板）
 ├── extension/         # 浏览器插件：上报"看到过"的作品
-└── data/              # pixiv.db / model.joblib / auto_boost.yaml / report.html（运行后生成）
+└── data/              # pixiv.db / model.joblib / auto_boost.yaml / report.html
+                       # report.mobile.html（运行后生成，手机版打分页）
+                       # skipped_lang.json（语言过滤跳过的作品明细，供人工复核误判）
 ```
 
 ## 合规与隐私

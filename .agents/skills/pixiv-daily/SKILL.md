@@ -61,7 +61,8 @@ Windows，Git Bash 或 cmd 均可）。
 - 默认本地服务器模式（`output.local_server: true`）：生成 `data/report.html` 后起
   反馈服务器并打开浏览器，**Ctrl+C 停止**；启动横幅里打印一次本机和局域网访问地址
   （带 token，`data/remote_token`），手机同一 Wi-Fi 打开局域网地址或扫旁边打印的
-  二维码（可选依赖 `qrcode`，未装则提示安装）即可远程打分。
+  二维码（可选依赖 `qrcode`，未装则提示安装；同一次启动还会生成 `data/report_qr.png`
+  并自动用系统图片查看器打开，依赖 `pillow`）即可远程打分。
   首次运行 Windows 防火墙弹窗请允许。
 - 已评分过的作品自动去重，不会重复出现；被屏蔽标签命中的作品仍打分入库，只在
   报告底部折叠区可见。

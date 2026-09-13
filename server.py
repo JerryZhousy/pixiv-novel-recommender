@@ -1,6 +1,8 @@
 """本地反馈服务器：把报告变成可交互的打分页面，并接收浏览器插件的曝光上报。
 
-  GET  /?token=...        → 返回 data/report.html（打分按钮可用）
+  GET  /?token=...        → 返回 data/report.html（电脑版打分页面）
+  GET  /m?token=...       → 返回 data/report.mobile.html（手机版布局；同一份报告
+                            数据的触屏重排，启动横幅的二维码指向这里）
   POST /api/feedback      → {"novel_id": 123, "verdict": "...", "token": "..."}
                             verdict: like|mid|dislike|not_interested
                             👍 正样本 / 😐 弱正样本 / 👎 强负样本 / 🚫 弱负样本
@@ -11,14 +13,17 @@
 
 访问控制：所有内容接口都要 token（首次启动自动生成，存于 data/remote_token）。
 output.listen 配置为 "lan" 时监听 0.0.0.0，手机/局域网设备可通过
-http://<电脑IP>:<端口>/?token=... 远程打分（启动输出附扫码二维码，可选依赖
-qrcode）；"localhost" 则仅本机可访问。访问地址只在启动横幅里打印一次。
+http://<电脑IP>:<端口>/?token=... 远程打分（启动输出附扫码二维码，并生成
+data/report_qr.png 用系统图片查看器打开；可选依赖 qrcode/pillow，扫的是
+/m 手机版页面）；"localhost" 则仅本机可访问。访问地址只在启动横幅里打印一次。
 
 用法：python server.py 常驻；或由 recommend.py 在生成报告后自动启动。
 """
 import io
 import json
+import os
 import secrets
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -93,14 +98,18 @@ def lan_ip():
         s.close()
 
 
-def access_urls(port=None):
-    """打印/打开用的访问地址列表（含 token）；listen=lan 时第 2 个是局域网地址。"""
+def access_urls(port=None, mobile=False):
+    """打印/打开用的访问地址列表（含 token）；listen=lan 时第 2 个是局域网地址。
+
+    mobile=True 生成手机版页面（/m）的地址，启动横幅的二维码指向它。
+    """
     cfg = settings.load_config()
     port = int(port or cfg["output"].get("serve_port", 8765))
     token = _load_token()
-    urls = [f"http://127.0.0.1:{port}/?token={token}"]
+    prefix = "/m" if mobile else "/"
+    urls = [f"http://127.0.0.1:{port}{prefix}?token={token}"]
     if (cfg["output"].get("listen") or "localhost").lower() == "lan":
-        urls.append(f"http://{lan_ip()}:{port}/?token={token}")
+        urls.append(f"http://{lan_ip()}:{port}{prefix}?token={token}")
     return urls
 
 
@@ -119,6 +128,37 @@ def qr_text(url):
     return buf.getvalue().replace("\xa0", " ")
 
 
+def qr_image(url):
+    """生成 PNG 二维码（黑码白底，存 data/report_qr.png，每次启动覆盖）。
+
+    返回路径；依赖缺失（qrcode/pillow）或写文件失败时返回 None——横幅只是辅助，
+    任何失败都不能影响服务器启动。
+    """
+    try:
+        import qrcode
+        path = settings.DATA_DIR / "report_qr.png"
+        qr = qrcode.QRCode(border=2, box_size=8)
+        qr.add_data(url)
+        qr.make()
+        qr.make_image(fill_color="black", back_color="white").save(str(path))
+        return path
+    except Exception:
+        return None
+
+
+def _open_file(path):
+    """用系统默认程序打开文件（Windows 下即关联的图片查看器）。成功返回 True。"""
+    try:
+        if hasattr(os, "startfile"):  # Windows
+            os.startfile(str(path))
+            return True
+        import subprocess
+        opener = "open" if sys.platform == "darwin" else "xdg-open"
+        return subprocess.Popen([opener, str(path)]).wait() == 0
+    except Exception:
+        return False
+
+
 def make_server(port=None, db_path=None, report_path=None):
     cfg = settings.load_config()
     ocfg = cfg["output"]
@@ -127,6 +167,7 @@ def make_server(port=None, db_path=None, report_path=None):
     host = "0.0.0.0" if listen == "lan" else "127.0.0.1"
     token = _load_token()
     report_path = Path(report_path) if report_path else (settings.DATA_DIR / "report.html")
+    mobile_path = settings.mobile_report_path(report_path)
 
     class Handler(BaseHTTPRequestHandler):
         def _headers(self, code=200, ctype="application/json; charset=utf-8"):
@@ -157,16 +198,26 @@ def make_server(port=None, db_path=None, report_path=None):
             if u.path == "/health":
                 self._json({"ok": True})
                 return
-            if u.path in ("/", "/index.html", "/report.html"):
+            # 电脑版与手机版是同一份报告数据的两套布局；/m 供手机扫码/局域网直达
+            page = {"/": report_path, "/index.html": report_path,
+                    "/report.html": report_path,
+                    "/m": mobile_path, "/m/": mobile_path,
+                    "/mobile": mobile_path}.get(u.path)
+            if page is not None:
                 if not self._authorized(query):
                     self._json({"error": "token 无效（地址应形如 /?token=...，"
                                          "完整地址见服务器启动输出）"}, 403)
                     return
                 try:
-                    html = report_path.read_text(encoding="utf-8")
+                    html = page.read_text(encoding="utf-8")
                 except FileNotFoundError:
-                    self._json({"error": "report.html 不存在，请先运行 recommend.py"}, 404)
-                    return
+                    # 手机版缺失（旧版本生成的报告还没重新生成）时回退电脑版，
+                    # 保证 /m 打开的始终是可打分的页面
+                    if page is mobile_path and report_path.exists():
+                        html = report_path.read_text(encoding="utf-8")
+                    else:
+                        self._json({"error": "report.html 不存在，请先运行 recommend.py"}, 404)
+                        return
                 # 注入 token，页面上的打分按钮才能通过鉴权
                 html = html.replace("</head>",
                                     f'<script>window.FB_TOKEN={json.dumps(token)}</script></head>')
@@ -188,8 +239,9 @@ def make_server(port=None, db_path=None, report_path=None):
                 self._json({"error": "token 无效"}, 403)
                 return
 
-            conn = db.connect(db_path)
+            conn = None
             try:
+                conn = db.connect(db_path)
                 if u.path == "/api/feedback":
                     nid = int(body.get("novel_id") or 0)
                     verdict = body.get("verdict")
@@ -233,8 +285,13 @@ def make_server(port=None, db_path=None, report_path=None):
                     self._json({"ok": True})
                 else:
                     self._json({"error": "not found"}, 404)
+            except Exception as e:
+                # 异常裸奔会直接断开连接，客户端只看到"网络错误"，手机端会误报
+                # "需要通过本地服务器打开"；转成 500 JSON 把真实原因带回页面
+                self._json({"error": f"服务器内部错误：{e}"}, 500)
             finally:
-                conn.close()
+                if conn is not None:
+                    conn.close()
 
         def log_message(self, *args):  # 静默访问日志
             pass
@@ -248,16 +305,27 @@ def start_server(port=None, db_path=None, report_path=None):
     print(f"[反馈服务器] 监听 {httpd.server_address[0]}:{httpd.server_address[1]}"
           f"（Ctrl+C 停止）")
     urls = access_urls(httpd.server_address[1])
-    print(f"[反馈服务器]   本机打分：{urls[0]}")
+    print(f"[反馈服务器]   本机打分（电脑版页面）：{urls[0]}")
     if len(urls) > 1:
-        print(f"[反馈服务器]   手机/局域网打分：{urls[1]}"
+        print(f"[反馈服务器]   电脑版页面（局域网）：{urls[1]}"
               f"（需同一 Wi-Fi；首次运行 Windows 防火墙可能弹窗，请允许）")
-        qr = qr_text(urls[1])
+        # 二维码指向手机版页面：与电脑版分开、为手机重排的打分布局
+        murl = access_urls(httpd.server_address[1], mobile=True)[1]
+        print(f"[反馈服务器]   手机打分（手机版页面，扫码直达）：{murl}")
+        qr = qr_text(murl)
         if qr:
-            print("[反馈服务器]   手机扫码即可打开上述地址：")
+            print("[反馈服务器]   手机扫码即可打开上述手机版页面：")
             print(qr.rstrip("\n"))
         else:
             print("[反馈服务器]   提示：pip install qrcode 后，这里会显示手机扫码用的二维码")
+        img = qr_image(murl)
+        if img:
+            if _open_file(img):
+                print(f"[反馈服务器]   二维码图片：{img}（已用系统图片查看器打开）")
+            else:
+                print(f"[反馈服务器]   二维码图片：{img}（自动打开失败，请手动查看）")
+        elif qr:  # qrcode 可用但图片生成失败，多半缺 pillow
+            print("[反馈服务器]   提示：pip install pillow 后，启动时还会生成并打开图片二维码")
     return httpd
 
 

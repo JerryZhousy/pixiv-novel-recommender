@@ -196,11 +196,12 @@ def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=
 
 
 def render_report(cfg, shown, blocked_list, new_count, auc, sub_items=None,
-                  auc_detail=None):
+                  auc_detail=None, mobile=False):
+    """渲染报告 HTML。mobile=True 时用手机版布局（同数据，触屏优化的另一套模板）。"""
     env = Environment(
         loader=FileSystemLoader(settings.PACKAGE_DIR), autoescape=True
     )
-    tpl = env.get_template("report.html.j2")
+    tpl = env.get_template("report.mobile.html.j2" if mobile else "report.html.j2")
     return tpl.render(
         generated_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
         auc=f"{auc:.3f}" if auc else "–",
@@ -319,9 +320,16 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
     out_path = settings.report_path(cfg)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html, encoding="utf-8")
+    # 手机版：同一份报告数据的触屏布局，server.py 的 /m 路由与启动二维码指向它
+    mobile_path = settings.mobile_report_path(out_path)
+    mobile_path.write_text(
+        render_report(cfg, shown, blocked_list, new_count, auc, sub_items,
+                      auc_detail, mobile=True),
+        encoding="utf-8")
 
     print(f"[完成] 本次新评分 {new_count} 部 ｜ 屏蔽 {len(blocked_list)} 部 ｜ 展示 {len(shown)} 部")
     print(f"[完成] 报告已生成：{out_path}")
+    print(f"[完成] 手机版报告已生成：{mobile_path}（server.py 的 /m 路由使用）")
     if open_browser is None:
         open_browser = bool(cfg["output"]["open_browser"])
     if open_browser and new_count + len(blocked_list) > 0:

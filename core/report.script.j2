@@ -1,0 +1,120 @@
+// 打分页共享脚本：由 report.html.j2（电脑版）和 report.mobile.html.j2（手机版）
+// 通过 jinja include 引入到各自的 <script> 标签内。本文件是 jinja 模板，
+// JS 代码里不能出现 jinja 定界符序列（双花括号等），否则渲染时会解析出错。
+// 页面需提供的元素：#selall（全选框，可省略）、#selcount（已选计数）、
+// .selbox（作品勾选框）、.fb（单部作品的按钮组容器）。
+// 手机版按钮是"emoji + 文字"两行结构（文字在 .t span 里），电脑版是纯文本按钮；
+// 读写按钮文字统一走 btnText/setBtnText，两种结构都兼容。
+var selAll = document.getElementById('selall');
+if (selAll) {
+  selAll.addEventListener('change', function () {
+    document.querySelectorAll('.selbox').forEach(function (c) { c.checked = selAll.checked; });
+    updateSelCount();
+  });
+}
+document.querySelectorAll('.selbox').forEach(function (c) {
+  c.addEventListener('change', updateSelCount);
+});
+function btnText(btn) {
+  var t = btn.querySelector('.t');
+  return t ? t.textContent : btn.textContent;
+}
+function setBtnText(btn, s) {
+  var t = btn.querySelector('.t');
+  if (t) { t.textContent = s; } else { btn.textContent = s; }
+}
+function updateSelCount() {
+  var n = document.querySelectorAll('.selbox:checked').length;
+  var el = document.getElementById('selcount');
+  if (el) el.textContent = '已选 ' + n + ' 部';
+}
+function getSelectedIds() {
+  return Array.prototype.map.call(
+    document.querySelectorAll('.selbox:checked'),
+    function (c) { return parseInt(c.dataset.id, 10); });
+}
+function kindLabel(kind) {
+  return kind === 'like' ? '喜欢' : (kind === 'mid' ? '一般'
+    : (kind === 'dislike' ? '不喜欢' : '不感兴趣'));
+}
+function postJSON(url, body) {
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }).then(function (r) {
+    return r.text().then(function (t) {
+      var d = null;
+      try { d = t ? JSON.parse(t) : null; } catch (e) { d = null; }
+      if (d === null) {
+        throw new Error('服务器响应异常（HTTP ' + r.status + '，请看服务器控制台输出）');
+      }
+      if (!d.ok) { throw new Error(d.error || '未知错误'); }
+      return d;
+    });
+  }, function () {
+    // fetch 本身失败：几乎都是连不上服务器（服务器已停止/不在同一 Wi-Fi/防火墙拦截），
+    // 而不是"没通过服务器打开"——按真实原因提示，避免误导
+    throw new Error('无法连接本地服务器——请确认 python recommend.py 或 server.py 仍在运行，'
+                    + '且手机与电脑连的是同一个 Wi-Fi');
+  });
+}
+function sendBatch(kind) {
+  var ids = getSelectedIds();
+  if (!ids.length) { alert('请先勾选作品（可点"全选"）'); return; }
+  postJSON('/api/feedback_batch', { ids: ids, verdict: kind, token: window.FB_TOKEN || '' })
+    .then(function (d) {
+      document.querySelectorAll('.selbox:checked').forEach(function (c) { c.checked = false; });
+      if (selAll) selAll.checked = false;
+      updateSelCount();
+      document.getElementById('selcount').textContent =
+        '✔ 已对 ' + d.updated + ' 部作品标记「' + kindLabel(kind) + '」（下次 train.py 生效）';
+    })
+    .catch(function (e) { alert('批量操作失败：' + e.message); });
+}
+function sendFb(btn) {
+  var id = btn.dataset.id, v = btn.dataset.v;
+  postJSON('/api/feedback', {novel_id: parseInt(id, 10), verdict: v,
+                             token: window.FB_TOKEN || ''})
+    .then(function (d) { markRecorded(btn, v); })
+    .catch(function (e) { alert('保存失败：' + e.message); });
+}
+function markRecorded(btn, v) {
+  var box = btn.closest('.fb');
+  box.querySelectorAll('button').forEach(function (b) {
+    b.classList.remove('on-like', 'on-dislike', 'on-mid', 'on-ni', 'on-bm');
+    if (b.dataset.v) {  // 恢复打分按钮原文字（不动 🔖 稍后再看），改主意时旧档位不留"已记录"
+      if (!b.dataset.orig) b.dataset.orig = btnText(b);
+      setBtnText(b, b.dataset.orig);
+    }
+  });
+  btn.classList.add(v === 'like' ? 'on-like' : (v === 'mid' ? 'on-mid' : (v === 'dislike' ? 'on-dislike' : 'on-ni')));
+  // 手机版 emoji 行保留、只改文字行；电脑版按钮文字里自带 emoji，整钮替换
+  var t = btn.querySelector('.t');
+  if (t) { t.textContent = '已记录'; }
+  else {
+    btn.textContent = v === 'like' ? '👍 已记录' : (v === 'mid' ? '😐 已记录'
+      : (v === 'dislike' ? '👎 已记录' : '🚫 已记录'));
+  }
+}
+function sendLater(btn) {
+  var id = btn.dataset.id;
+  btn.disabled = true;
+  postJSON('/api/read_later', {novel_id: parseInt(id, 10), token: window.FB_TOKEN || ''})
+    .then(function (d) {
+      btn.classList.add('on-bm');
+      var t = btn.querySelector('.t');
+      if (t) { t.textContent = '已标记'; } else { btn.textContent = '🔖 已标记'; }
+    })
+    .catch(function (e) {
+      btn.disabled = false;
+      alert('稍后再看失败：' + e.message);
+    });
+}
+// 电脑版/手机版互跳链接：token 由服务器注入（window.FB_TOKEN），补全到 href 上
+(function () {
+  var dl = document.getElementById('desklink');
+  if (dl) dl.href = '/?token=' + (window.FB_TOKEN || '');
+  var ml = document.getElementById('moblink');
+  if (ml) ml.href = '/m?token=' + (window.FB_TOKEN || '');
+})();
