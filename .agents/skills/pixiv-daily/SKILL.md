@@ -100,3 +100,9 @@ python .agents/skills/pixiv-daily/scripts/status.py
 
 输出：各 label_source 样本量、老化窗口内待定作品数、模型训练时间与当时的评估指标、
 报告/调权文件的新鲜度。凭据只报告"已配置/未配置"，不显示值。
+
+## 与 Git 的边界
+
+日常运行只产生 `data/` 下的变更（已在 .gitignore 中），不需要提交。如果你在此过程中
+顺带改了代码或配置结构，完成一个阶段性更改并跑过 `python tests_smoke.py` 后，按
+pixiv-dev skill 的「Git 提交纪律」提交：只 add 本次任务相关的文件，不整包暂存。

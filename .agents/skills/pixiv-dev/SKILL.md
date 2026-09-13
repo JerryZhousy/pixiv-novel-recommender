@@ -29,7 +29,7 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 | `subscribe.py` | 订阅标签增量抓取 | 作品 label=NULL/source=subscription，永不参与训练 |
 | `tune_boost.py` | 按收藏率自动生成标签倍率 | 中评不计入收藏率统计（与 train 口径一致） |
 | `server.py` | 反馈服务器（打分/曝光上报/token 鉴权） | CORS 只允许 `https://www.pixiv.net` |
-| `core/report.html.j2` | 报告模板 | 打分按钮要和 server.py 的 verdict 取值对应 |
+| `core/report.html.j2` | 报告模板（手机版 `core/report.mobile.html.j2`，由 server 的 `/m` 路由返回） | 打分按钮要和 server.py 的 verdict 取值对应 |
 | `tests_smoke.py` | 冒烟测试（合成数据，零网络） | 每个行为一个 ✅ 小节，见"测试"节 |
 
 ## 不变量（动代码前逐条对照）
@@ -60,7 +60,7 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 2. 用 `db.classify_feed_item(n, aging_days, channel)` 得到 (label, source)；新通道名
    会生成 `<channel>_unbookmarked` / `<channel>_recent` 两个 source。
 3. 入库**必须**走 `db.upsert_novel`（它实现全部粘性规则），禁止对 novels 裸 INSERT/UPDATE。
-4. `settings.DEFAULTS → train.negative_weights` 加该来源的默认权重；README 的
+4. `core/settings.py` 的 `DEFAULTS → train.negative_weights` 加该来源的默认权重；README 的
    「标签语义」表同步加一行。
 5. 若有独立老化窗口，把 `<channel>_recent: 天数` 同时加进 `collect_data.py` 末尾和
    `recommend.py` 里的两处 `age_unlabeled` 规则字典。
@@ -71,7 +71,7 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 
 1. `db.record_feedback`：加 verdict → (label, source, severity)，接入现有 severity
    比较逻辑（只升不降）。
-2. `settings.DEFAULTS → train.negative_weights` 加来源权重（若有训练语义）。
+2. `core/settings.py` 的 `DEFAULTS → train.negative_weights` 加来源权重（若有训练语义）。
 3. `server.py` 的 verdict 白名单（`/api/feedback` 与 `/api/feedback_batch` 两处）放行。
 4. `core/report.html.j2` 加按钮（卡片与顶部批量操作栏都要），POST 到对应接口。
 5. 注意统计口径：非"收藏"档（如 😐）要排除在 tune_boost / 口味画像的收藏率之外
@@ -102,8 +102,19 @@ python tests_smoke.py
   （现成断言可参考「标签粘性」「PU 式样本权重」「四档严重度」等小节）。
 - 网络相关逻辑（翻页、语言过滤）也有离线测试段（mock 迭代器），照抄现有模式。
 
-## 提交纪律
+## Git 提交纪律
 
-- `config.yaml`、`data/`（含 pixiv.db、model.joblib、remote_token）永不入库；
+完成一个**阶段性更改**后立即 commit——"一个阶段" = 一个自包含的改动（新通道、
+新档位、一次 schema 迁移、一个 bug 修复或一次重构），且 `python tests_smoke.py`
+全部 ✅。不要攒多个阶段最后一起提交，也不要把做到一半的改动提交进去。
+
+- **只 add 本次任务涉及的文件**（含改过的 `.agents/skills/` 下的 skill）——工作区里
+  可能同时存在用户自己的半成品改动，禁止用 `git add -A` / `git add .` 整包暂存；
+  提交前用 `git status --short` 和 `git diff --cached --stat` 核对暂存内容。
+- `config.yaml` 与 `data/`（pixiv.db、model.joblib、remote_token 等）已被 .gitignore
+  排除，永不入库；若它们出现在暂存区，先停下核对 ignore 规则再继续。
+- message 沿用仓库现有格式 `Type: 一句话摘要`（Type 取 Add/Fix/Refactor/Docs/Test），
+  摘要用中文，如 `Add: 新增稍后再看打分档位`。
 - README 是用户文档，改配置键/新增通道/新增打分档位时要同步更新对应章节和
-  「目录结构」；代码注释解释"为什么"（尤其 PU 语义），与现有风格保持一致。
+  「目录结构」，与代码放进同一次提交；代码注释解释"为什么"（尤其 PU 语义），
+  与现有风格保持一致。
