@@ -206,6 +206,49 @@ def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=
     return shown, blocked_list, new_count
 
 
+def pending_recommend_items(conn, model, blocked_tags, boost_map=None,
+                            series_likes=None, exclude_ids=None, limit=500):
+    """补充"已曝光但还没处理"的历史推荐作品，返回展示项（格式同 score_feed）。
+
+    报告不应只含本次新抓的：窗口内曝光过、你还没处理的（label=NULL——没点链接
+    去读、没打过分、没收藏、也还没过老化窗）更该留在报告里等处理。
+    已处理过的天然被排除：读过/打过分→label 或来源变化，收藏→label=1，
+    超老化窗→转 0，插件"看过标题"→title_skipped。
+
+    分数用当前模型重算（与本次新作品同尺度混排），并同步刷新 scores；
+    屏蔽按**当前**名单重判——所以取消屏蔽后，原本被屏蔽的作品会重新出现。
+    """
+    boost_map = boost_map or {}
+    exclude_ids = exclude_ids or set()
+    rows = conn.execute(
+        """SELECT n.* FROM novels n JOIN scores s ON s.novel_id = n.novel_id
+           WHERE n.label IS NULL
+             AND n.label_source IN ('recommended_recent', 'follow_recent', 'new_recent')
+           ORDER BY s.score DESC LIMIT ?""", (int(limit),)).fetchall()
+    recs = [dict(r) for r in rows if r["novel_id"] not in exclude_ids]
+    if not recs:
+        return []
+    probs = features.score_records(model, recs, series_likes=series_likes)
+
+    items = []
+    for rec, raw in zip(recs, probs):
+        score = float(raw)
+        tags = json.loads(rec["tags"]) if rec["tags"] else []
+        matched = [t for t in blocked_tags if t in tags]
+        matched_boost = [t for t in tags if t in boost_map]
+        if matched_boost:
+            score = apply_boost(score, boost_map, matched_boost)
+        db.record_score(conn, rec["novel_id"], score, matched)   # 刷新分数/屏蔽标记
+        if matched:
+            continue
+        item = to_item(rec, score, matched)
+        item["boost_tags"] = matched_boost
+        item["boosted"] = bool(matched_boost)
+        items.append(item)
+    conn.commit()
+    return items
+
+
 def render_report(cfg, shown, blocked_list, new_count, auc, sub_items=None,
                   auc_detail=None, mobile=False):
     """渲染报告 HTML。mobile=True 时用手机版布局（同数据，触屏优化的另一套模板）。"""
@@ -299,6 +342,13 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
             print(f"[订阅] 本次推荐 {len(sub_items)} 部订阅新作")
         else:
             print("[订阅] 未配置订阅标签（subscribe.tags 或 auto_from_boost）")
+    # 补充历史未处理作品：报告不只有本次新抓的，上次没处理的这次还在
+    extra = pending_recommend_items(
+        conn, model, blocked_tags, boost_map, series_likes=series_likes,
+        exclude_ids={i["novel_id"] for i in shown})
+    if extra:
+        print(f"[推荐] 补充 {len(extra)} 部历史未处理作品（未读/未评分/未收藏）")
+        shown = shown + extra
     conn.close()
 
     pool = [i for i in shown if i["score"] >= float(cfg["recommend"]["min_score"])]

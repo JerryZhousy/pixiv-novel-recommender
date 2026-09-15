@@ -707,6 +707,31 @@ def main():
             "SELECT label, label_source FROM novels WHERE novel_id=37007").fetchone()
         assert row_c["label"] == 1 and row_c["label_source"] == "explicit_like",             f"缓存作品被误改写: {dict(row_c)}"
         print(f"{PASS_MARK} 作品级缓存：已标注/已评分的旧作品抓到即跳过写入，只处理新作")
+
+        # 推荐补充：已曝光但未处理（label NULL）的历史推荐作品继续进报告，
+        # 已处理（反馈/收藏/老化转负）或命中当前屏蔽名单的不补
+        for _nid, _tags in ((39001, ["奇幻", "战斗"]), (39002, ["奇幻"])):
+            db.upsert_novel(conn, fake_novel(_nid, _tags, 101),
+                            label=None, label_source="recommended_recent")
+            db.record_score(conn, _nid, 0.5, [])
+        conn.commit()
+        pend_ids = [i["novel_id"] for i in
+                    recommend.pending_recommend_items(conn, model_t, [], {})]
+        assert 39001 in pend_ids and 39002 in pend_ids,             f"历史未处理作品未补充进展示池: {pend_ids}"
+        pend_blocked = recommend.pending_recommend_items(conn, model_t, ["奇幻"], {})
+        assert all(i["novel_id"] not in (39001, 39002) for i in pend_blocked),             "命中当前屏蔽名单的作品不应补充（屏蔽变动即时生效）"
+        pend_ex = recommend.pending_recommend_items(
+            conn, model_t, [], {}, exclude_ids={39001, 39002})
+        assert all(i["novel_id"] not in (39001, 39002) for i in pend_ex),             "本次已展示过的作品不应重复补充"
+        db.record_feedback(conn, 39001, "dislike")     # 处理过 → 退出补充
+        pend_after = [i["novel_id"] for i in
+                      recommend.pending_recommend_items(conn, model_t, [], {})]
+        assert 39001 not in pend_after, "已反馈的作品不应再补充"
+        conn.execute("DELETE FROM scores WHERE novel_id IN (39001, 39002)")
+        conn.execute("DELETE FROM novels WHERE novel_id IN (39001, 39002)")
+        conn.commit()
+        print(f"{PASS_MARK} 推荐补充：已曝光未处理的推荐作品继续进报告，"
+              "已处理/已屏蔽/本次已展示的不重复补")
         conn.execute("DELETE FROM scores WHERE novel_id IN (37007, 37008, 37009)")
         conn.execute("DELETE FROM novels WHERE novel_id IN (37007, 37008, 37009)")
         conn.commit()
