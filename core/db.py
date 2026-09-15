@@ -379,7 +379,20 @@ def age_unlabeled(conn, rules):
     return aged
 
 
-def sample_weights(rows, weight_map):
+def _time_decay(first_seen, now, half_life_days, min_decay):
+    """指数时间衰减因子：每过 half_life_days 权重减半，最低 min_decay。"""
+    if not first_seen:
+        return float(min_decay)      # 没有时间信息，按最老的一批处理
+    try:
+        age = (now - datetime.fromisoformat(str(first_seen))).total_seconds() / 86400.0
+    except (TypeError, ValueError):
+        return float(min_decay)
+    if age <= 0:
+        return 1.0
+    return max(float(min_decay), 0.5 ** (age / float(half_life_days)))
+
+
+def sample_weights(rows, weight_map, half_life_days=0, min_decay=0.2):
     """按 label/label_source 分配训练权重（PU 式）。
 
     label=1 默认 1.0，但中等评价（explicit_mid）是弱正向，单独设权
@@ -387,25 +400,35 @@ def sample_weights(rows, weight_map):
     label=-1 按来源区分严重度：explicit_dislike（👎 不喜欢）默认 1.5、
     not_interested（🚫 不感兴趣）默认 0.8；
     0 → 按 label_source 查 weight_map（如 recommended_unbookmarked: 0.5）；
-    未配置的来源按 1.0。返回与 rows 等长的 list[float]。
+    未配置的来源按 1.0。
+
+    half_life_days > 0 时再乘一层**时间衰减**（按 first_seen，即首次采集/收藏
+    被记录的时间）：每过 half_life_days 权重减半、最低不低于 min_decay。这样近期
+    收藏与反馈对口味的影响更大，模型能跟上喜好变化；0 表示关闭（权重与时间无关）。
+    返回与 rows 等长的 list[float]。
     """
     out = []
+    now = datetime.now()
     for r in rows:
         lab = r.get("label")
         src = r.get("label_source") or ""
         if lab == 1:
             if src == "explicit_mid":
-                out.append(float((weight_map or {}).get("explicit_mid", 0.4)))
+                w = float((weight_map or {}).get("explicit_mid", 0.4))
             else:
-                out.append(1.0)
+                w = 1.0
         elif lab == -1:
             wm = weight_map or {}
             w = wm.get(src)  # not_interested 有自己的较低权重
             if w is None:
                 w = wm.get("explicit_dislike", 1.5)
-            out.append(float(w))
+            w = float(w)
         else:
-            out.append(float((weight_map or {}).get(src, 1.0)))
+            w = float((weight_map or {}).get(src, 1.0))
+        if half_life_days and float(half_life_days) > 0:
+            w *= _time_decay(r.get("first_seen"), now,
+                             half_life_days, min_decay)
+        out.append(w)
     return out
 
 

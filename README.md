@@ -90,6 +90,7 @@ python get_token.py --code 刚复制的code
 | `collect.follow_feed` | 是否启用关注作者新作负样本通道（默认开）|
 | `collect.title_skip_aging_days` | 插件曝光转为弱负样本的老化窗口（默认 3 天）|
 | `train.negative_weights` | 各来源样本的训练权重（PU 式降权 + 👎/🚫 严重度），见「标签语义」|
+| `train.time_decay_half_life_days` / `time_decay_min` | 样本权重的**时间衰减**：每过这么多年权重减半（默认 365 天），下限 `min_decay`（默认 0.2）；0 = 关闭 |
 | `train.non_content_tags` | 追加的非内容标签（元数据标记，语言/篇幅/原创等，内置表之外的补充）|
 | `train.model` | `two_tower`（默认，质量塔+口味塔）/ `logreg` / `lightgbm`（需 `pip install lightgbm`）|
 | `web.phpsessid` | 网页版 Cookie，启用阅读历史通道（Premium）与报告「稍后再看」，见「反馈闭环」|
@@ -183,6 +184,11 @@ python recommend.py      # 抓推荐流 → 打分 → 屏蔽过滤/加权 → �
   信号可以越过窗口
 - **权重语义**：`train.negative_weights` 是**同负类内部的相对强度**；类平衡系数
   （正负类数量差）在 train.py 里单独折算进权重，二者相乘后才是实际样本权重
+- **时间衰减**（`train.time_decay_half_life_days`，默认 365 天）：样本权重再乘一层
+  按收藏时间的指数衰减——每过一年权重减半、最低降到 `time_decay_min`（默认 0.2）。
+  于是**近期收藏/反馈对口味影响更大**，模型能跟上喜好变化，而早期收藏不会被完全
+  丢弃（下限保底）。时间取"首次采集到该收藏的时刻"；历史收藏是同一批采集进来的，
+  因此衰减对它们一视同仁，之后新增的收藏会自然获得更高的相对权重。设 0 关闭
 - **老化窗口**（`feed_aging_days` / `follow_aging_days`，默认各 7 天）：作品出现超过 N 天且仍未
   收藏才转负，避免「还没来得及看」被误判成「不喜欢」；转正由 `collect_data.py` /
   `recommend.py` 每次运行自动完成

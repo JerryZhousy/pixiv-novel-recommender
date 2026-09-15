@@ -239,6 +239,30 @@ def main():
             f"PU 降权映射错误: {w}"
         print(f"{PASS_MARK} PU 式样本权重：推荐流 0.5 / 已读 0.7 / 标题跳过 0.3 / 👎 1.5 / 🚫 0.8 / 中评 0.4")
 
+        # 时间衰减：权重随收藏时间指数衰减（半衰期语义），可关闭、有下限
+        from datetime import datetime as _dt, timedelta as _td
+        _now = _dt.now()
+        rows_t = [
+            {"label": 1, "label_source": "bookmark_public",
+             "first_seen": _now.isoformat()},
+            {"label": 1, "label_source": "bookmark_public",
+             "first_seen": (_now - _td(days=365)).isoformat()},
+            {"label": 1, "label_source": "bookmark_public",
+             "first_seen": (_now - _td(days=3650)).isoformat()},
+            {"label": 0, "label_source": "new_unbookmarked",
+             "first_seen": (_now - _td(days=365)).isoformat()},
+        ]
+        wt = db.sample_weights(rows_t, cfg["train"]["negative_weights"],
+                               half_life_days=365, min_decay=0.2)
+        assert abs(wt[0] - 1.0) < 1e-6, f"新样本不应衰减: {wt}"
+        assert abs(wt[1] - 0.5) < 1e-3, f"一个半衰期应减半: {wt}"
+        assert abs(wt[2] - 0.2) < 1e-6, f"应受 min_decay 下限: {wt}"
+        assert abs(wt[3] - 0.5) < 1e-3, f"负样本同样按时间衰减: {wt}"
+        assert db.sample_weights(rows_t, cfg["train"]["negative_weights"]) == \
+            [1.0, 1.0, 1.0, 1.0], "默认 half_life=0 时不应衰减"
+        print(f"{PASS_MARK} 时间衰减：样本权重随收藏时间指数衰减（半衰期 365 天、"
+              "下限 0.2，可配置关闭）")
+
         # ---- 3. 推荐打分 + 标签屏蔽 ----
         import recommend
         assert recommend.load_auto_boost() == {}, "测试隔离失败：读到了真实项目的自动权重"

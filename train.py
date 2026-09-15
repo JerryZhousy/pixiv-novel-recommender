@@ -298,7 +298,10 @@ def main(cfg=None, db_path=None, model_path=None):
     y_bin = (y == 1).astype(int)
 
     # 样本权重 = 类平衡系数 × PU 来源权重（config 里的数值是负类内的字面相对强度）
-    w_src = np.array(db.sample_weights(rows, tcfg.get("negative_weights") or {}))
+    w_src = np.array(db.sample_weights(
+        rows, tcfg.get("negative_weights") or {},
+        half_life_days=float(tcfg.get("time_decay_half_life_days", 365) or 0),
+        min_decay=float(tcfg.get("time_decay_min", 0.2))))
     n_total, n_pos_cls = len(y_bin), int(y_bin.sum())
     n_neg_cls = n_total - n_pos_cls
     balance = np.where(y_bin == 1, n_total / (2.0 * n_pos_cls),

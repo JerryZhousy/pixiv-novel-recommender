@@ -50,6 +50,11 @@ DEFAULTS = {
         "non_content_tags": [],
         "cv_folds": 5,
         "logreg_c": 1.0,
+        # 样本权重的时间衰减：每过这么多年权重减半（按首次采集/收藏记录的时间），
+        # 让近期口味影响更大、跟上喜好变化；0 = 关闭。min 是衰减下限，
+        # 避免早期收藏被完全抹掉（0.2 = 最老也只降到两成）
+        "time_decay_half_life_days": 365,
+        "time_decay_min": 0.2,
         # 简介 char n-gram 特征：实测（本机数据）对时间切分 AUC 无增益且略负，
         # 故默认关闭；需要时可开启并调大 caption_min_df 抑制过拟合
         "caption_features": False,
