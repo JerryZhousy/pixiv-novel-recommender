@@ -1,6 +1,6 @@
 ---
 name: pixiv-auth
-description: 获取和修复 Pixiv 小说推荐器需要的全部凭据：refresh_token（gppt 自动或 get_token.py 手动 OAuth）、user_id、网页版 PHPSESSID（Premium 阅读历史通道）、插件上报 token，以及登录失败/请求超时的排查。只要出现"登录失败""token 过期""重新登录""PHPSESSID""阅读历史拉不到数据""refresh_token 怎么填"等场景就使用本 skill。
+description: 获取和修复 Pixiv 小说推荐器需要的全部凭据：refresh_token（gppt 自动或 get_token.py 手动 OAuth）、user_id、网页版 PHPSESSID（Premium 阅读历史通道）、打分页面登录密码（插件上报用），以及登录失败/请求超时的排查。只要出现"登录失败""token 过期""重新登录""PHPSESSID""阅读历史拉不到数据""refresh_token 怎么填"等场景就使用本 skill。
 ---
 
 # Pixiv 凭据获取与修复
@@ -13,8 +13,8 @@ description: 获取和修复 Pixiv 小说推荐器需要的全部凭据：refres
 | `user_id` | 顶层 | 拉自己的收藏 | 登录时报无法获取（token 正常时可自动补） |
 | `web.phpsessid` | `web:` 段 | 阅读历史负样本通道（Premium 专有） | 采集时该通道报错或拉不到 |
 
-**硬规则：绝不把 refresh_token、PHPSESSID、data/remote_token 的值打印到对话、
-日志或任何文件里**；检查凭据只判断"是否已配置"（可用
+**硬规则：绝不把 refresh_token、PHPSESSID、打分登录密码（`output.password` 或
+`data/password`）的值打印到对话、日志或任何文件里**；检查凭据只判断"是否已配置"（可用
 `.agents/skills/pixiv-daily/scripts/status.py`）。让用户自己把值填进 config.yaml，
 或引导用户粘贴时提醒其打码。
 
@@ -76,13 +76,14 @@ gppt login-interactive          # 弹浏览器登录，成功后终端输出 JSO
      （`{last_id}` 是翻页占位符，必须保留）。
    - `响应不是 JSON（可能被重定向到登录页）`：PHPSESSID 失效，重新复制。
 
-## 插件上报 token（浏览器插件用）
+## 插件上报密码（浏览器插件用）
 
 插件（`extension/`）把"看到过"的作品上报给本地服务器，需要两个值和服务器一致：
 
 - 端口：与 `output.serve_port`（默认 8765）一致，改了要同步改 `extension/content.js`
   顶部的 `ENDPOINT` 并重新加载插件；
-- token：`data/remote_token` 文件的内容填入 `content.js` 顶部的 `TOKEN`（首次运行
-  服务器后生成一次即可）。**不要把 token 内容贴进对话**，让用户自己复制。
+- 密码：打分页面的登录密码（`config.yaml` 的 `output.password`，留空时是 `data/password`
+  或启动横幅打印的那串）填入 `content.js` 顶部的 `PASSWORD`。**不要把密码贴进对话**，
+  让用户自己复制。
 
 详见 `extension/README.md`。

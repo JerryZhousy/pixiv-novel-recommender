@@ -102,7 +102,8 @@ def main():
         for path, label in ((("refresh_token",), "refresh_token"),
                             (("user_id",), "user_id"),
                             (("proxy",), "proxy"),
-                            (("web", "phpsessid"), "web.phpsessid")):
+                            (("web", "phpsessid"), "web.phpsessid"),
+                            (("output", "password"), "output.password")):
             v = cfg
             for k in path:
                 v = (v or {}).get(k) if isinstance(v, dict) else None

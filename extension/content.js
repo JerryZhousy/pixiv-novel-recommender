@@ -21,10 +21,11 @@
  *  - 你之后点开、收藏或打分的作品会被更强的信号覆盖，不会被这个弱信号冤枉。
  */
 
-// 与 config.yaml 的 output.serve_port 一致；TOKEN 与 data/remote_token 内容一致
-//（服务器鉴权用，改动后需在 chrome://extensions 重新加载插件）
+// 与 config.yaml 的 output.serve_port 一致；PASSWORD 与登录密码一致
+//（config.yaml 的 output.password，或留空时自动生成的 data/password；
+// 改动后需在 chrome://extensions 重新加载插件）
 const ENDPOINT = "http://127.0.0.1:8765/api/impression";
-const TOKEN = "";
+const PASSWORD = "";
 const SEND_INTERVAL_MS = 30_000;
 
 const NOVEL_LINK_RE = /\/novel\/show\.php\?id=(\d+)/;
@@ -69,25 +70,26 @@ let warnedToken = false;
 
 function send() {
   if (!enabled || pending.size === 0) return;
-  if (!TOKEN) {
+  if (!PASSWORD) {
     if (!warnedToken) {
       warnedToken = true;
-      console.warn("[小说口味采集器] 未配置 TOKEN：请在 content.js 顶部的 TOKEN 填入 " +
-        "data/remote_token 的内容，并在 chrome://extensions 重新加载插件。上报已暂停。");
+      console.warn("[小说口味采集器] 未配置 PASSWORD：请在 content.js 顶部的 PASSWORD 填入 " +
+        "登录密码（config.yaml 的 output.password，或 data/password 的内容），" +
+        "并在 chrome://extensions 重新加载插件。上报已暂停。");
     }
-    return; // 不发送也不清空，配置好 TOKEN 后自动继续
+    return; // 不发送也不清空，配置好 PASSWORD 后自动继续
   }
   const ids = Array.from(pending);
   pending.clear();
   fetch(ENDPOINT, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ids, token: TOKEN }),
+    body: JSON.stringify({ ids, password: PASSWORD }),
   }).then((r) => {
     if (r.status === 403 && !warnedToken) {
       warnedToken = true;
-      console.warn("[小说口味采集器] 上报被拒绝（403）：TOKEN 与 data/remote_token 不一致，" +
-        "请更新 content.js 的 TOKEN 并重新加载插件。");
+      console.warn("[小说口味采集器] 上报被拒绝（403）：PASSWORD 与服务器登录密码不一致，" +
+        "请更新 content.js 的 PASSWORD 并重新加载插件。");
     }
   }).catch(() => {
     // 本地服务器没开：放回去，下个周期重试

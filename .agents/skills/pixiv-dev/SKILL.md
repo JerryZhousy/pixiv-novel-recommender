@@ -28,7 +28,7 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 | `recommend.py` | 打分、屏蔽/加权、MMR 重排、渲染报告 | 打分即"已曝光"（scores 表），与 label 解耦 |
 | `subscribe.py` | 订阅标签增量抓取 | 作品 label=NULL/source=subscription，永不参与训练 |
 | `tune_boost.py` | 按收藏率自动生成标签倍率 | 中评不计入收藏率统计（与 train 口径一致） |
-| `server.py` | 反馈服务器（打分/曝光上报/token 鉴权） | CORS 只允许 `https://www.pixiv.net` |
+| `server.py` | 反馈服务器（密码登录/会话 Cookie/曝光上报） | CORS 只允许 `https://www.pixiv.net` |
 | `core/report.html.j2` | 报告模板（手机版 `core/report.mobile.html.j2`，由 server 的 `/m` 路由返回） | 打分按钮要和 server.py 的 verdict 取值对应 |
 | `tests_smoke.py` | 冒烟测试（合成数据，零网络） | 每个行为一个 ✅ 小节，见"测试"节 |
 
@@ -51,7 +51,8 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 9. **斜杠拼标签拆分**（`features.split_tag`）在入库时自动做，含空格的系列名
    （如 `Fate/Grand Order`）不拆；老库靠 `PRAGMA user_version` 迁移。
 10. **凭据红线**：`config.yaml` 含凭据不得提交/打印；refresh_token、PHPSESSID、
-    `data/remote_token` 的值不能出现在代码、日志或对话里。
+    打分登录密码（`output.password` / `data/password`）的值不能出现在代码、日志或
+    对话里（服务器启动横幅向本机用户打印密码属于正常 UX，但不要把它抄进对话/文件）。
 
 ## 配方：新增一个负样本通道
 
@@ -86,8 +87,9 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 ## 配方：改报告/接口
 
 - 模板由 `recommend.render_report` 用 jinja2 渲染，`autoescape=True` 别关；
-- 报告页打分靠 server.py 注入的 `window.FB_TOKEN`（`</head>` 替换），新接口调用
-  要带上它；新 POST 端点记得加 token 校验（`_authorized`）；
+- 报告页打分靠会话 Cookie 鉴权（浏览器在 `/api/login` 输密码后服务器下发
+  `pnr_session`），页面脚本不再需要注入 token；插件等直连客户端在请求体里带
+  `password`。新 POST 端点记得走 `_authorized`（内部已同时支持 Cookie 和 password）；
 - CORS 只放行 `https://www.pixiv.net`（插件上报用），不要放宽为 `*`。
 
 ## 测试（改完必须跑）
@@ -111,7 +113,7 @@ python tests_smoke.py
 - **只 add 本次任务涉及的文件**（含改过的 `.agents/skills/` 下的 skill）——工作区里
   可能同时存在用户自己的半成品改动，禁止用 `git add -A` / `git add .` 整包暂存；
   提交前用 `git status --short` 和 `git diff --cached --stat` 核对暂存内容。
-- `config.yaml` 与 `data/`（pixiv.db、model.joblib、remote_token 等）已被 .gitignore
+- `config.yaml` 与 `data/`（pixiv.db、model.joblib、password 等）已被 .gitignore
   排除，永不入库；若它们出现在暂存区，先停下核对 ignore 规则再继续。
 - message 沿用仓库现有格式 `Type: 一句话摘要`（Type 取 Add/Fix/Refactor/Docs/Test），
   摘要用中文，如 `Add: 新增稍后再看打分档位`。

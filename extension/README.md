@@ -27,8 +27,9 @@
 
 - **端口**：与 `config.yaml` 的 `output.serve_port` 保持一致（默认 8765）；改了端口需
   同步修改 `content.js` 顶部的 `ENDPOINT` 并重新加载插件
-- **访问令牌**：服务器带 token 鉴权，插件需在 `content.js` 顶部的 `TOKEN` 填入
-  `data/remote_token` 文件的内容（默认生成后是固定的，填一次即可）
+- **登录密码**：服务器用密码登录鉴权，插件需在 `content.js` 顶部的 `PASSWORD` 填入
+  打分页面的登录密码——即 `config.yaml` 的 `output.password`（留空时见服务器启动横幅
+  打印的密码，或 `data/password` 文件的内容；固定不变，填一次即可）
 
 ## 注意
 

@@ -364,46 +364,87 @@ def main():
         assert row_skel["label"] is None, "空特征骨架行不应被转换"
         print(f"{PASS_MARK} 标题跳过：曝光过窗→弱负样本（空元数据行不转换）")
 
+        import http.client
         import server as srv
         import threading
         import urllib.error
+        import urllib.parse
         import urllib.request
         httpd = srv.make_server(port=0, db_path=db_path, report_path=tmp / "report.html")
         port = httpd.server_address[1]
-        token = (tmp / "remote_token").read_text(encoding="utf-8").strip()
+        password = srv._load_password()
+        base = f"http://127.0.0.1:{port}"
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         try:
-            def _post(path, obj):
+            def _post(path, obj, cookie=""):
                 req = urllib.request.Request(
-                    f"http://127.0.0.1:{port}{path}",
-                    data=json.dumps(obj).encode(),
+                    f"{base}{path}", data=json.dumps(obj).encode(),
                     headers={"Content-Type": "application/json"})
+                if cookie:
+                    req.add_header("Cookie", cookie)
                 return urllib.request.urlopen(req).read()
 
-            # 无 token 一律 403（接口与报告页）
+            # 未登录：接口 403；报告页直接给登录表单（网址固定，不再带 token）
             try:
                 _post("/api/feedback", {"novel_id": 30005, "verdict": "dislike"})
-                assert False, "无 token 应被拒绝"
+                assert False, "未登录接口应被拒绝"
             except urllib.error.HTTPError as e:
-                assert e.code == 403, f"无 token 应 403: {e.code}"
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/")
-                assert False, "无 token 访问报告应被拒绝"
-            except urllib.error.HTTPError as e:
-                assert e.code == 403, f"无 token 读报告应 403: {e.code}"
+                assert e.code == 403, f"未登录应 403: {e.code}"
+            login_html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+            assert 'action="/api/login"' in login_html and "登录" in login_html, \
+                "未登录访问报告页应返回登录表单"
 
-            # 带 token → 打分与曝光上报正常入库
+            # 密码错误：403 并回显错误（不泄露任何 token）
+            try:
+                _post("/api/login", {"password": "wrong", "next": "/"})
+                assert False, "错误密码应被拒绝"
+            except urllib.error.HTTPError as e:
+                assert e.code == 403 and "密码错误" in e.read().decode("utf-8"), \
+                    "错误密码应返回登录页并提示"
+
+            # 插件式直连：请求体带 password 即可调用接口
             _post("/api/feedback", {"novel_id": 30005, "verdict": "dislike",
-                                    "token": token})
+                                    "password": password})
             assert conn.execute("SELECT label FROM novels WHERE novel_id=30005") \
-                .fetchone()["label"] == -1, "服务器反馈未入库"
-            _post("/api/impression", {"ids": [35001], "token": token})
+                .fetchone()["label"] == -1, "密码鉴权反馈未入库"
+            _post("/api/impression", {"ids": [35001], "password": password})
             assert conn.execute("SELECT 1 FROM impressions WHERE novel_id=35001").fetchone(), \
                 "插件曝光未入库"
 
+            # 浏览器登录：表单 POST 密码 → 303 跳转 + 下发 HttpOnly 会话 Cookie
+            c = http.client.HTTPConnection("127.0.0.1", port)
+            c.request("POST", "/api/login",
+                      body=urllib.parse.urlencode({"password": password, "next": "/m"}),
+                      headers={"Content-Type": "application/x-www-form-urlencoded"})
+            lr = c.getresponse()
+            set_cookie = lr.getheader("Set-Cookie") or ""
+            lr.read()
+            c.close()
+            assert lr.status == 303 and lr.getheader("Location") == "/m", \
+                f"登录应 303 跳转: {lr.status} {lr.getheader('Location')}"
+            assert "pnr_session=" in set_cookie and "HttpOnly" in set_cookie, \
+                f"登录未下发 HttpOnly 会话 Cookie: {set_cookie!r}"
+            cookie = "pnr_session=" + set_cookie.split("pnr_session=", 1)[1].split(";", 1)[0]
+
+            # 会话 Cookie 可读报告页（电脑版 + 手机版），且页面不再依赖注入的 token
+            html_srv = urllib.request.urlopen(urllib.request.Request(
+                f"{base}/", headers={"Cookie": cookie})).read().decode("utf-8")
+            assert "sendFb" in html_srv and "测试小说" in html_srv, "服务器返回的报告异常"
+            assert "window.FB_TOKEN" not in html_srv, "报告不应再注入 token"
+            assert 'id="moblink" href="/m"' in html_srv, "电脑版缺少手机版固定链接"
+            html_m = urllib.request.urlopen(urllib.request.Request(
+                f"{base}/m", headers={"Cookie": cookie})).read().decode("utf-8")
+            assert 'name="viewport"' in html_m and "测试小说" in html_m, "/m 未返回手机版报告"
+            assert 'id="desklink" href="/"' in html_m, "/m 页面缺少电脑版固定链接"
+            # 带 Cookie 的会话可调用接口（页面打分走这条路，无需密码）
+            _post("/api/feedback", {"novel_id": 30005, "verdict": "like"}, cookie=cookie)
+            assert conn.execute("SELECT label FROM novels WHERE novel_id=30005") \
+                .fetchone()["label"] == 1, "会话 Cookie 反馈未入库"
+
             # 批量打分：🚫 不感兴趣应用于多部作品
             _post("/api/feedback_batch",
-                  {"ids": [34001, 46001], "verdict": "not_interested", "token": token})
+                  {"ids": [34001, 46001], "verdict": "not_interested",
+                   "password": password})
             labs = {r["novel_id"]: (r["label"], r["label_source"]) for r in conn.execute(
                 "SELECT novel_id, label, label_source FROM novels WHERE novel_id IN (34001, 46001)")}
             assert labs[34001] == (-1, "not_interested") and labs[46001] == (-1, "not_interested"),                 f"批量不感兴趣未生效: {labs}"
@@ -416,7 +457,7 @@ def main():
 
             srv._marker_novel = lambda nid: marker_calls.append(nid) or {}
             try:
-                _post("/api/read_later", {"novel_id": 30007, "token": token})
+                _post("/api/read_later", {"novel_id": 30007, "password": password})
                 assert marker_calls == [30007], \
                     f"read_later 未调用 pixiv marker: {marker_calls}"
                 assert conn.execute(
@@ -424,7 +465,7 @@ def main():
                 ).fetchone()["c"] == 0, "marker 不应在 novels 表新增行（不改变训练标签）"
                 srv._marker_novel = _marker_boom
                 try:
-                    _post("/api/read_later", {"novel_id": 30007, "token": token})
+                    _post("/api/read_later", {"novel_id": 30007, "password": password})
                     assert False, "pixiv 未登录（SystemExit）应返回 500"
                 except urllib.error.HTTPError as e:
                     assert e.code == 500, f"marker 失败应 500: {e.code}"
@@ -441,7 +482,7 @@ def main():
             try:
                 try:
                     _post("/api/feedback", {"novel_id": 30005, "verdict": "like",
-                                            "token": token})
+                                            "password": password})
                     assert False, "内部异常应返回 500"
                 except urllib.error.HTTPError as e:
                     assert e.code == 500, f"内部异常应 500: {e.code}"
@@ -450,35 +491,16 @@ def main():
             finally:
                 srv.db.record_feedback = orig_rf
 
-            # 带 token 读报告，且页面注入了打分令牌
-            html_srv = urllib.request.urlopen(
-                f"http://127.0.0.1:{port}/?token={token}").read().decode("utf-8")
-            assert "sendFb" in html_srv and "测试小说" in html_srv, "服务器返回的报告异常"
-            assert "window.FB_TOKEN" in html_srv, "报告未注入打分令牌"
-
             # HTTP/1.1 + Content-Length：浏览器可复用连接、明确响应体长度
             #（HTTP/1.0 每次请求重开 TCP，且靠读到 EOF 判定结束）
-            resp_h = urllib.request.urlopen(f"http://127.0.0.1:{port}/health")
+            resp_h = urllib.request.urlopen(f"{base}/health")
             body_h = resp_h.read()
             assert resp_h.version == 11, f"响应应为 HTTP/1.1: {resp_h.version}"
             assert resp_h.getheader("Content-Length") == str(len(body_h)), \
                 "响应缺少正确的 Content-Length"
-
-            # 手机版路由 /m：同样的 token 鉴权与令牌注入，返回的是触屏布局
-            html_m = urllib.request.urlopen(
-                f"http://127.0.0.1:{port}/m?token={token}").read().decode("utf-8")
-            assert 'name="viewport"' in html_m and "测试小说" in html_m, \
-                "/m 未返回手机版报告"
-            assert "window.FB_TOKEN" in html_m, "/m 未注入打分令牌"
-            assert 'id="desklink"' in html_m, "/m 页面缺少电脑版互跳链接"
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/m")
-                assert False, "无 token 访问 /m 应被拒绝"
-            except urllib.error.HTTPError as e:
-                assert e.code == 403, f"无 token 访问 /m 应 403: {e.code}"
         finally:
             httpd.shutdown()
-        print(f"{PASS_MARK} 反馈服务器：token 鉴权 / 打分 / 曝光上报 / 异常转 500 / 电脑版+手机版报告页全部可用")
+        print(f"{PASS_MARK} 反馈服务器：密码登录 / 会话 Cookie / 插件密码上报 / 异常转 500 / 电脑版+手机版报告页全部可用")
 
         # ---- 3.46 订阅标签：增量抓取 + 独立区块推荐 ----
         import subscribe
@@ -838,7 +860,7 @@ def main():
                 return iter([])
 
         rec_mod.PixivClient = _FakeClient
-        srv_mod.access_urls = lambda port=None: [f"http://127.0.0.1:{port}/?token=x"]
+        srv_mod.access_urls = lambda port=None: [f"http://127.0.0.1:{port}/"]
         srv_mod.serve_blocking = \
             lambda port=None, db_path=None, report_path=None: served.update(ok=True)
         webbrowser.open = lambda *a, **k: False
@@ -855,7 +877,7 @@ def main():
         print(f"{PASS_MARK} recommend 交互模式：feed 未注入时正确启动反馈服务器")
 
         # ---- 3.48b 局域网地址终端二维码（可选依赖 qrcode，未装则优雅跳过）----
-        qr = srv_mod.qr_text("http://192.168.1.5:8765/?token=abc123")
+        qr = srv_mod.qr_text("http://192.168.1.5:8765/")
         if qr is None:
             print(f"{PASS_MARK} 二维码：未安装 qrcode 时返回 None（由调用方打印安装提示）")
         else:
@@ -869,7 +891,7 @@ def main():
             print(f"{PASS_MARK} 二维码：局域网地址渲染为终端半块字符（未装 qrcode 则优雅跳过）")
 
         # ---- 3.48c 图片二维码：生成 PNG（打开查看器由启动横幅负责，测试不弹窗）----
-        img_path = srv_mod.qr_image("http://192.168.1.5:8765/m?token=abc123")
+        img_path = srv_mod.qr_image("http://192.168.1.5:8765/m")
         if img_path is None:
             print(f"{PASS_MARK} 图片二维码：依赖缺失时返回 None，不影响服务器启动")
         else:

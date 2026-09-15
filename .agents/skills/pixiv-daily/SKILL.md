@@ -14,8 +14,9 @@ description: 运行 Pixiv 小说口味推荐器的日常流程：采集数据 �
 Windows，Git Bash 或 cmd 均可）。
 
 1. `config.yaml` 已填 `refresh_token`、`user_id`、`proxy`——只检查键是否存在，
-   **绝不把凭据值打印到对话或文件里**（refresh_token、PHPSESSID、data/remote_token
-   都是敏感信息，config.yaml 含凭据且在 .gitignore 中，不得提交或外传）。
+   **绝不把凭据值打印到对话或文件里**（refresh_token、PHPSESSID、打分登录密码
+   `output.password`/`data/password` 都是敏感信息，config.yaml 含凭据且在 .gitignore
+   中，不得提交或外传）。
 2. `python collect_data.py` 首次运行前必须完成上一步；`recommend.py` 需要先有
    `data/model.joblib`（没有会提示先跑 `python train.py`）。
 3. 采集/推荐走真实网络且每请求随机延迟 1~2 秒，一次可能要几分钟。用
@@ -60,10 +61,10 @@ Windows，Git Bash 或 cmd 均可）。
 
 - 默认本地服务器模式（`output.local_server: true`）：生成 `data/report.html` 后起
   反馈服务器并打开浏览器，**Ctrl+C 停止**；启动横幅里打印一次本机和局域网访问地址
-  （带 token，`data/remote_token`），手机同一 Wi-Fi 打开局域网地址或扫旁边打印的
-  二维码（可选依赖 `qrcode`，未装则提示安装；同一次启动还会生成 `data/report_qr.png`
-  并自动用系统图片查看器打开，依赖 `pillow`）即可远程打分。
-  首次运行 Windows 防火墙弹窗请允许。
+  与登录密码（`output.password`，留空则自动生成于 `data/password`），手机同一 Wi-Fi
+  打开局域网地址、输入密码登录，或扫旁边打印的二维码（可选依赖 `qrcode`，未装则提示
+  安装；同一次启动还会生成 `data/report_qr.png` 并自动用系统图片查看器打开，依赖
+  `pillow`）即可远程打分。首次运行 Windows 防火墙弹窗请允许。
 - 已评分过的作品自动去重，不会重复出现；被屏蔽标签命中的作品仍打分入库，只在
   报告底部折叠区可见。
 - 报告分档是**相对名次**不是概率：前 20%「强推」、前 50%「可看」、其余「略过」。
@@ -87,7 +88,7 @@ Windows，Git Bash 或 cmd 均可）。
 | `[终止] 未找到模型文件` | 先跑 `python train.py` |
 | `模型加载失败`（反序列化错误） | sklearn 版本变了，重新 `python train.py` |
 | 报告里打分按钮提示需要服务器 | 必须用 `python recommend.py`（默认）或 `python server.py` 打开，不能直接双击 report.html 文件 |
-| 手机打不开局域网地址 | 确认同一 Wi-Fi、`output.listen: "lan"`、防火墙放行；地址带 `?token=` |
+| 手机打不开局域网地址 | 确认同一 Wi-Fi、`output.listen: "lan"`、防火墙放行；打开后需输入启动横幅里的登录密码 |
 | 关注流没拉到数据 | 确认已关注且近期有更新；刚启用时靠老化窗口慢慢积累，一两天内没数据属正常 |
 | 阅读历史拉不到 | Premium 专有 + PHPSESSID 可能过期 → pixiv-auth skill |
 

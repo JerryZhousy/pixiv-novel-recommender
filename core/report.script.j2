@@ -62,7 +62,7 @@ function postJSON(url, body) {
 function sendBatch(kind) {
   var ids = getSelectedIds();
   if (!ids.length) { alert('请先勾选作品（可点"全选"）'); return; }
-  postJSON('/api/feedback_batch', { ids: ids, verdict: kind, token: window.FB_TOKEN || '' })
+  postJSON('/api/feedback_batch', { ids: ids, verdict: kind })
     .then(function (d) {
       document.querySelectorAll('.selbox:checked').forEach(function (c) { c.checked = false; });
       if (selAll) selAll.checked = false;
@@ -74,8 +74,7 @@ function sendBatch(kind) {
 }
 function sendFb(btn) {
   var id = btn.dataset.id, v = btn.dataset.v;
-  postJSON('/api/feedback', {novel_id: parseInt(id, 10), verdict: v,
-                             token: window.FB_TOKEN || ''})
+  postJSON('/api/feedback', {novel_id: parseInt(id, 10), verdict: v})
     .then(function (d) { markRecorded(btn, v); })
     .catch(function (e) { alert('保存失败：' + e.message); });
 }
@@ -100,7 +99,7 @@ function markRecorded(btn, v) {
 function sendLater(btn) {
   var id = btn.dataset.id;
   btn.disabled = true;
-  postJSON('/api/read_later', {novel_id: parseInt(id, 10), token: window.FB_TOKEN || ''})
+  postJSON('/api/read_later', {novel_id: parseInt(id, 10)})
     .then(function (d) {
       btn.classList.add('on-bm');
       var t = btn.querySelector('.t');
@@ -111,10 +110,3 @@ function sendLater(btn) {
       alert('稍后再看失败：' + e.message);
     });
 }
-// 电脑版/手机版互跳链接：token 由服务器注入（window.FB_TOKEN），补全到 href 上
-(function () {
-  var dl = document.getElementById('desklink');
-  if (dl) dl.href = '/?token=' + (window.FB_TOKEN || '');
-  var ml = document.getElementById('moblink');
-  if (ml) ml.href = '/m?token=' + (window.FB_TOKEN || '');
-})();

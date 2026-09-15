@@ -1,30 +1,38 @@
 """本地反馈服务器：把报告变成可交互的打分页面，并接收浏览器插件的曝光上报。
 
-  GET  /?token=...        → 返回 data/report.html（电脑版打分页面）
-  GET  /m?token=...       → 返回 data/report.mobile.html（手机版布局；同一份报告
+  GET  /                  → 返回 data/report.html（电脑版打分页面；未登录先给登录页）
+  GET  /m                 → 返回 data/report.mobile.html（手机版布局；同一份报告
                             数据的触屏重排，启动横幅的二维码指向这里）
-  POST /api/feedback      → {"novel_id": 123, "verdict": "...", "token": "..."}
+  GET  /login?next=...    → 登录页（密码表单）
+  POST /api/login         → 校验密码，成功后下发会话 Cookie 并跳回 next
+  POST /api/feedback      → {"novel_id": 123, "verdict": "..."}
                             verdict: like|mid|dislike|not_interested
                             👍 正样本 / 😐 弱正样本 / 👎 强负样本 / 🚫 弱负样本
-  POST /api/feedback_batch→ {"ids": [123...], "verdict": "...", "token": "..."} 批量打分
-  POST /api/impression    → {"ids": [123...], "token": "..."} 浏览器插件上报"看到过"的作品
-  POST /api/read_later    → {"novel_id": 123, "token": "..."} 🔖 稍后再看：加入 pixiv 标记(marker)
-  GET  /health            → 存活检查（无需 token）
+  POST /api/feedback_batch→ {"ids": [123...], "verdict": "..."} 批量打分
+  POST /api/impression    → {"ids": [123...], "password": "..."} 浏览器插件上报"看到过"的作品
+  POST /api/read_later    → {"novel_id": 123} 🔖 稍后再看：加入 pixiv 标记(marker)
+  GET  /health            → 存活检查（无需登录）
 
-访问控制：所有内容接口都要 token（首次启动自动生成，存于 data/remote_token）。
-output.listen 配置为 "lan" 时监听 0.0.0.0，手机/局域网设备可通过
-http://<电脑IP>:<端口>/?token=... 远程打分（启动输出附扫码二维码，并生成
-data/report_qr.png 用系统图片查看器打开；可选依赖 qrcode/pillow，扫的是
-/m 手机版页面）；"localhost" 则仅本机可访问。访问地址只在启动横幅里打印一次。
+访问控制：页面和接口都要登录。密码取自 config.yaml 的 output.password；留空则首次
+启动自动生成一次并存入 data/password（固定不变）。浏览器登录后靠会话 Cookie 鉴权，
+所以网址是固定的 http://<电脑IP>:<端口>/（不再把随机 token 拼进地址）；插件这类走不了
+登录流程的客户端，直接在请求体里带 "password"。
+
+output.listen 配置为 "lan" 时监听 0.0.0.0，手机/局域网设备可打开
+http://<电脑IP>:<端口>/m 远程打分（启动输出附扫码二维码，并生成 data/report_qr.png
+用系统图片查看器打开；可选依赖 qrcode/pillow）；"localhost" 则仅本机可访问。
+访问地址与登录密码只在启动横幅里打印一次。
 
 用法：python server.py 常驻；或由 recommend.py 在生成报告后自动启动。
 """
+import html
 import io
 import json
 import os
 import secrets
 import sys
 import threading
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -69,17 +77,92 @@ def _marker_novel(novel_id):
     return res
 
 
-def _load_token():
-    """读取或生成访问令牌（局域网远程打分的简易鉴权）。"""
-    p = settings.DATA_DIR / "remote_token"
+def _load_password():
+    """返回登录密码：优先 config.yaml 的 output.password；留空则读取/生成 data/password。
+
+    自动生成的密码只写一次、此后固定不变，保证"网址 + 密码"都是稳定的。
+    """
+    cfg = settings.load_config()
+    pw = str((cfg.get("output") or {}).get("password") or "").strip()
+    if pw:
+        return pw
+    p = settings.DATA_DIR / "password"
     if p.exists():
         t = p.read_text(encoding="utf-8").strip()
         if t:
             return t
-    t = secrets.token_hex(8)
+    t = secrets.token_urlsafe(6)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(t, encoding="utf-8")
     return t
+
+
+# 登录会话：登录成功后下发随机会话 id（只存内存，重启服务器即失效，需重新登录）
+_sessions = set()
+_sessions_lock = threading.Lock()
+
+
+def _new_session():
+    sid = secrets.token_urlsafe(24)
+    with _sessions_lock:
+        _sessions.add(sid)
+    return sid
+
+
+def _session_ok(sid):
+    if not sid:
+        return False
+    with _sessions_lock:
+        return sid in _sessions
+
+
+def _safe_next(nxt):
+    """只接受站内绝对路径，防把登录后跳转开放成任意站点。"""
+    nxt = (nxt or "/").strip()
+    return nxt if nxt.startswith("/") and not nxt.startswith("//") else "/"
+
+
+_LOGIN_HTML = """<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pixiv 小说推荐 · 登录</title>
+<style>
+  body{font-family:"Segoe UI",system-ui,"Microsoft YaHei",sans-serif;margin:0;
+       background:#f0f2f5;color:#222;display:flex;min-height:100vh;
+       align-items:center;justify-content:center}
+  form{background:#fff;border-radius:12px;padding:26px 22px;width:min(340px,86vw);
+       box-shadow:0 2px 12px rgba(0,0,0,.1)}
+  h1{font-size:18px;margin:0 0 16px}
+  input[type=password]{width:100%;box-sizing:border-box;font-size:16px;padding:11px 12px;
+       border:1px solid #d8dde5;border-radius:8px;margin-bottom:12px}
+  button{width:100%;font-size:16px;padding:11px;border:0;border-radius:8px;
+       background:#1a73e8;color:#fff;cursor:pointer}
+  button:active{background:#1667cf}
+  .err{color:#c0392b;font-size:13px;margin:0 0 10px}
+  .hint{color:#888;font-size:12px;margin:12px 0 0;line-height:1.6}
+</style>
+</head>
+<body>
+<form method="post" action="/api/login">
+  <h1>📚 Pixiv 小说推荐 · 登录</h1>
+  __ERROR__
+  <input type="password" name="password" placeholder="登录密码" autofocus
+         autocomplete="current-password">
+  <input type="hidden" name="next" value="__NEXT__">
+  <button type="submit">登录</button>
+  <p class="hint">密码见启动横幅，或 config.yaml 的 output.password。</p>
+</form>
+</body>
+</html>
+"""
+
+
+def _login_page(next_path="/", error=""):
+    err = f'<p class="err">{html.escape(error)}</p>' if error else ""
+    return (_LOGIN_HTML.replace("__ERROR__", err)
+                       .replace("__NEXT__", html.escape(_safe_next(next_path), quote=True)))
 
 
 def lan_ip():
@@ -99,17 +182,16 @@ def lan_ip():
 
 
 def access_urls(port=None, mobile=False):
-    """打印/打开用的访问地址列表（含 token）；listen=lan 时第 2 个是局域网地址。
+    """打印/打开用的访问地址列表（不含 token，登录靠密码）；listen=lan 时第 2 个是局域网地址。
 
     mobile=True 生成手机版页面（/m）的地址，启动横幅的二维码指向它。
     """
     cfg = settings.load_config()
     port = int(cfg["output"].get("serve_port", 8765)) if port is None else int(port)
-    token = _load_token()
     prefix = "/m" if mobile else "/"
-    urls = [f"http://127.0.0.1:{port}{prefix}?token={token}"]
+    urls = [f"http://127.0.0.1:{port}{prefix}"]
     if (cfg["output"].get("listen") or "localhost").lower() == "lan":
-        urls.append(f"http://{lan_ip()}:{port}{prefix}?token={token}")
+        urls.append(f"http://{lan_ip()}:{port}{prefix}")
     return urls
 
 
@@ -166,7 +248,7 @@ def make_server(port=None, db_path=None, report_path=None):
     port = int(ocfg.get("serve_port", 8765)) if port is None else int(port)
     listen = (ocfg.get("listen") or "localhost").lower()
     host = "0.0.0.0" if listen == "lan" else "127.0.0.1"
-    token = _load_token()
+    password = _load_password()
     report_path = Path(report_path) if report_path else (settings.DATA_DIR / "report.html")
     mobile_path = settings.mobile_report_path(report_path)
 
@@ -182,7 +264,7 @@ def make_server(port=None, db_path=None, report_path=None):
             if length is not None:
                 self.send_header("Content-Length", str(length))
             # 仅允许 pixiv 页面上的插件脚本跨域上报（报告页是同源请求，无需 CORS）；
-            # 不用 * ，避免任意网页都能带着泄露的 token 调用接口
+            # 不用 * ，避免任意网页都能带着泄露的密码调用接口
             self.send_header("Access-Control-Allow-Origin", "https://www.pixiv.net")
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -194,9 +276,58 @@ def make_server(port=None, db_path=None, report_path=None):
             self._headers(code, length=len(body))
             self.wfile.write(body)
 
-        def _authorized(self, query, body=None):
-            supplied = (query.get("token") or [""])[0] or (body or {}).get("token") or ""
-            return secrets.compare_digest(str(supplied), token)
+        def _cookie_session(self):
+            """从 Cookie 取会话 id（浏览器登录后自动带上）。"""
+            c = SimpleCookie()
+            try:
+                c.load(self.headers.get("Cookie") or "")
+            except CookieError:
+                return None
+            morsel = c.get("pnr_session")
+            return morsel.value if morsel else None
+
+        def _authorized(self, body=None):
+            """浏览器走会话 Cookie；插件等直连客户端在请求体里带 password。"""
+            if _session_ok(self._cookie_session()):
+                return True
+            supplied = str((body or {}).get("password") or "")
+            # 编码成 bytes 比较，兼容非 ASCII 密码（compare_digest 对 str 仅限 ASCII）
+            return secrets.compare_digest(supplied.encode("utf-8"),
+                                          password.encode("utf-8"))
+
+        def _login_page(self, next_path="/", error="", code=200):
+            body = _login_page(next_path, error).encode("utf-8")
+            self._headers(code, "text/html; charset=utf-8", length=len(body))
+            self.wfile.write(body)
+
+        def _handle_login(self):
+            """POST /api/login：接受表单或 JSON，密码正确就下发会话 Cookie 并跳回 next。"""
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+            fields = {}
+            if ctype == "application/x-www-form-urlencoded":
+                fields = {k: v[0] for k, v in
+                          parse_qs(raw.decode("utf-8", "replace")).items()}
+            else:
+                try:
+                    fields = json.loads(raw or b"{}")
+                except ValueError:
+                    fields = {}
+            nxt = _safe_next(fields.get("next"))
+            supplied = str(fields.get("password") or "")
+            if secrets.compare_digest(supplied.encode("utf-8"),
+                                      password.encode("utf-8")):
+                sid = _new_session()
+                self.send_response(303)
+                self.send_header("Location", nxt)
+                self.send_header(
+                    "Set-Cookie",
+                    f"pnr_session={sid}; Path=/; HttpOnly; SameSite=Lax")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._login_page(nxt, "密码错误", code=403)
 
         def do_OPTIONS(self):
             self._headers(204)
@@ -207,30 +338,31 @@ def make_server(port=None, db_path=None, report_path=None):
             if u.path == "/health":
                 self._json({"ok": True})
                 return
+            if u.path in ("/login", "/login/"):
+                self._login_page(query.get("next", ["/"])[0])
+                return
             # 电脑版与手机版是同一份报告数据的两套布局；/m 供手机扫码/局域网直达
             page = {"/": report_path, "/index.html": report_path,
                     "/report.html": report_path,
                     "/m": mobile_path, "/m/": mobile_path,
                     "/mobile": mobile_path}.get(u.path)
             if page is not None:
-                if not self._authorized(query):
-                    self._json({"error": "token 无效（地址应形如 /?token=...，"
-                                         "完整地址见服务器启动输出）"}, 403)
+                if not self._authorized():
+                    # 未登录直接给登录页（登录后跳回原页面），网址本身保持固定
+                    nxt = "/m" if u.path in ("/m", "/m/", "/mobile") else "/"
+                    self._login_page(nxt)
                     return
                 try:
-                    html = page.read_text(encoding="utf-8")
+                    html_text = page.read_text(encoding="utf-8")
                 except FileNotFoundError:
                     # 手机版缺失（旧版本生成的报告还没重新生成）时回退电脑版，
                     # 保证 /m 打开的始终是可打分的页面
                     if page is mobile_path and report_path.exists():
-                        html = report_path.read_text(encoding="utf-8")
+                        html_text = report_path.read_text(encoding="utf-8")
                     else:
                         self._json({"error": "report.html 不存在，请先运行 recommend.py"}, 404)
                         return
-                # 注入 token，页面上的打分按钮才能通过鉴权
-                html = html.replace("</head>",
-                                    f'<script>window.FB_TOKEN={json.dumps(token)}</script></head>')
-                body = html.encode("utf-8")
+                body = html_text.encode("utf-8")
                 self._headers(200, "text/html; charset=utf-8", length=len(body))
                 self.wfile.write(body)
             else:
@@ -238,15 +370,17 @@ def make_server(port=None, db_path=None, report_path=None):
 
         def do_POST(self):
             u = urlparse(self.path)
-            query = parse_qs(u.query)
+            if u.path == "/api/login":
+                self._handle_login()
+                return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
             except (ValueError, json.JSONDecodeError):
                 self._json({"error": "bad json"}, 400)
                 return
-            if not self._authorized(query, body):
-                self._json({"error": "token 无效"}, 403)
+            if not self._authorized(body):
+                self._json({"error": "未登录或密码错误"}, 403)
                 return
 
             conn = None
@@ -310,10 +444,12 @@ def make_server(port=None, db_path=None, report_path=None):
 
 
 def start_server(port=None, db_path=None, report_path=None):
-    """创建服务器并打印启动横幅（访问地址/二维码只在这里打印一次）。返回 httpd。"""
+    """创建服务器并打印启动横幅（访问地址/密码/二维码只在这里打印一次）。返回 httpd。"""
     httpd = make_server(port, db_path, report_path)
     print(f"[反馈服务器] 监听 {httpd.server_address[0]}:{httpd.server_address[1]}"
           f"（Ctrl+C 停止）")
+    print(f"[反馈服务器]   登录密码：{_load_password()}"
+          f"（可在 config.yaml 的 output.password 固定）")
     urls = access_urls(httpd.server_address[1])
     print(f"[反馈服务器]   本机打分（电脑版页面）：{urls[0]}")
     if len(urls) > 1:
@@ -321,7 +457,7 @@ def start_server(port=None, db_path=None, report_path=None):
               f"（需同一 Wi-Fi；首次运行 Windows 防火墙可能弹窗，请允许）")
         # 二维码指向手机版页面：与电脑版分开、为手机重排的打分布局
         murl = access_urls(httpd.server_address[1], mobile=True)[1]
-        print(f"[反馈服务器]   手机打分（手机版页面，扫码直达）：{murl}")
+        print(f"[反馈服务器]   手机打分（手机版页面，扫码直达，打开后输入上面的密码登录）：{murl}")
         qr = qr_text(murl)
         if qr:
             print("[反馈服务器]   手机扫码即可打开上述手机版页面：")

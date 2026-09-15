@@ -105,6 +105,9 @@ DEFAULTS = {
         "local_server": True,
         "serve_port": 8765,
         "listen": "lan",
+        # 打分页面登录密码。留空则首次启动自动生成一次并存入 data/password
+        # （固定不变）；填了则以此为准，便于自己指定
+        "password": "",
     },
     "auto_boost": {
         "recent_days": 90,
