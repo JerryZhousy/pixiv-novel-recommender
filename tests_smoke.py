@@ -263,6 +263,28 @@ def main():
         print(f"{PASS_MARK} 时间衰减：样本权重随收藏时间指数衰减（半衰期 365 天、"
               "下限 0.2，可配置关闭）")
 
+        # 配置模板：键与 DEFAULTS 完全对齐（防漂移），凭据字段留空
+        import yaml as _yaml
+        _tpl_path = settings.PROJECT_ROOT / "config.example.yaml"
+        assert _tpl_path.exists(), "config.example.yaml 缺失"
+        _tpl = _yaml.safe_load(_tpl_path.read_text(encoding="utf-8"))
+
+        def _keys(d, prefix=""):
+            out = set()
+            for k, v in (d or {}).items():
+                out.add(prefix + k)
+                if isinstance(v, dict):
+                    out |= _keys(v, prefix + k + ".")
+            return out
+
+        _missing = sorted(_keys(settings.DEFAULTS) - _keys(_tpl))
+        _extra = sorted(_keys(_tpl) - _keys(settings.DEFAULTS))
+        assert not _missing and not _extra, \
+            f"配置模板与 DEFAULTS 不一致：缺少 {_missing}，多出 {_extra}"
+        assert not _tpl.get("refresh_token") and not _tpl.get("proxy") \
+            and not (_tpl.get("web") or {}).get("phpsessid"), "模板里的凭据字段必须留空"
+        print(f"{PASS_MARK} 配置模板：{len(_keys(_tpl))} 项与 DEFAULTS 完全对齐，凭据留空")
+
         # ---- 3. 推荐打分 + 标签屏蔽 ----
         import recommend
         assert recommend.load_auto_boost() == {}, "测试隔离失败：读到了真实项目的自动权重"

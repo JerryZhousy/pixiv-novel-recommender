@@ -74,7 +74,14 @@ python get_token.py --code 刚复制的code
 
 ## 第二步：填写 config.yaml
 
-至少填好 `refresh_token`、`user_id`、`proxy` 三项。常用配置说明：
+最省事的方式是从模板复制一份（`config.example.yaml` 带全部配置项的中文注释与默认值，
+键与代码里的默认值完全对齐、有测试守着）：
+
+```bash
+cp config.example.yaml config.yaml       # Windows: copy config.example.yaml config.yaml
+```
+
+然后至少填好 `refresh_token`、`user_id`、`proxy` 三项。常用配置说明：
 
 | 字段 | 说明 |
 |---|---|
