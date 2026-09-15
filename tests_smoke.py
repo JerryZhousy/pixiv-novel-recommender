@@ -575,6 +575,14 @@ def main():
         assert 'data-v="not_interested"' in html_sub, "订阅区块缺少 🚫 不感兴趣按钮"
         assert "sendLater" in html_sub, "订阅区块缺少 🔖 稍后再看按钮"
 
+        # 已给过反馈（🚫）的订阅候选不再被推荐（即使还没打过分、不在 scores 表）
+        conn.execute("INSERT INTO novels(novel_id, title, tags, label, label_source, first_seen) "
+                     "VALUES(37003, '被否掉的订阅作', '[\"奇幻\"]', -1, 'subscription', '2024-01-01')")
+        conn.commit()
+        sub_after = subscribe.score_and_render_items(conn, model_t, ["R-18"], {})
+        assert all(i["novel_id"] != 37003 for i in sub_after), \
+            "已标 🚫 的订阅候选不应再被推荐"
+
         # 推荐 / 订阅标签 分成两个可切换面板：两段都有内容时出现切换标签，
         # 推荐默认激活，订阅面板在 DOM 里但初始隐藏（display:none）
         from recommend import to_item as _to_item

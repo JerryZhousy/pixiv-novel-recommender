@@ -148,8 +148,8 @@ def score_and_render_items(conn, model, blocked_tags, boost_map):
         if matched_boost:
             score = apply_boost(score, boost_map, matched_boost)
         db.record_score(conn, rec["novel_id"], score, matched)
-        if matched or rec.get("label") == 1:
-            continue  # 屏蔽的不展示；已收藏的不需要推荐
+        if matched or rec.get("label") is not None:
+            continue  # 屏蔽的不展示；已给过反馈（👍/😐/👎/🚫）的不再推荐
         item = to_item(rec, score, matched)
         item["boost_tags"] = matched_boost
         item["boosted"] = bool(matched_boost)
