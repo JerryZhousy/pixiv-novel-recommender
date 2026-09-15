@@ -110,7 +110,9 @@ def load_auto_boost(path=None):
         return {}
     try:
         data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-        return {str(k).strip(): float(v) for k, v in data.items() if str(k).strip()}
+        # users入り 人气徽章不是内容标签：老版本/手改的权重文件里可能残留，读入时剔除
+        return {str(k).strip(): float(v) for k, v in data.items()
+                if str(k).strip() and features.is_content_tag(k)}
     except Exception as e:
         print(f"[警告] 自动权重文件读取失败，已忽略：{e}")
         return {}

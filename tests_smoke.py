@@ -546,6 +546,20 @@ def main():
             {"甲": 1.5, "乙": 1.2, "丙": 1.4})
         assert tags2 == ["手动", "甲", "丙"], f"订阅标签解析错误: {tags2}"
 
+        # users入り 人气徽章不是内容标签，任何来源（手动/调权/train/画像）都不纳入
+        tags_badge = subscribe.resolve_tags(
+            {"tags": ["手动", "オリジナルR-18小説100users入り"],
+             "auto_from_boost": 5, "min_factor": 1.0, "from_train": 5, "from_taste": 5},
+            {"オリジナルR-18小説100users入り": 2.0, "甲": 1.5},
+            train_tags=["100users入り", "乙"], taste_tags=["丙", "オリジナルR-18小説1000users入り"])
+        assert tags_badge == ["手动", "甲", "乙", "丙"], \
+            f"users入り 徽章混入订阅标签: {tags_badge}"
+        # 读取自动权重文件时同样剔除徽章（防老文件/手改残留）
+        boost_p = tmp / "auto_boost_badge.yaml"
+        boost_p.write_text("オリジナルR-18小説100users入り: 1.4\n甲: 1.2\n", encoding="utf-8")
+        assert recommend.load_auto_boost(boost_p) == {"甲": 1.2}, \
+            "load_auto_boost 未剔除 users入り 徽章"
+
         tags3 = subscribe.resolve_tags(
             {"tags": ["手动"], "auto_from_boost": 1, "min_factor": 1.3, "from_train": 2},
             {"甲": 1.5}, train_tags=["甲", "乙", "丙"])

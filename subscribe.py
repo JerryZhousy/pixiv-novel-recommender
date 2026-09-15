@@ -11,7 +11,7 @@
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from core import db
+from core import db, features
 
 
 def read_train_top(path=None):
@@ -44,11 +44,15 @@ def resolve_tags(sub_cfg, auto_boost, train_tags=None, taste_tags=None):
     + 口味画像（口味塔）正向标签前 N。
 
     四个来源按此顺序合并去重（手动 > 自动调权 > train 输出 > 口味画像标签）。
+    users入り 人气徽章不是内容标签（`features.is_content_tag`），任何来源都不纳入。
     """
+    def ok(t):
+        return bool(t) and features.is_content_tag(t)
+
     tags = []
     for t in (sub_cfg.get("tags") or []):
         t = str(t).strip()
-        if t and t not in tags:
+        if ok(t) and t not in tags:
             tags.append(t)
     n_auto = int(sub_cfg.get("auto_from_boost") or 0)
     if n_auto > 0 and auto_boost:
@@ -57,7 +61,7 @@ def resolve_tags(sub_cfg, auto_boost, train_tags=None, taste_tags=None):
         for t, f in sorted(auto_boost.items(), key=lambda kv: -kv[1]):
             if added >= n_auto:
                 break
-            if f < min_factor or t in tags:
+            if not ok(t) or f < min_factor or t in tags:
                 continue
             tags.append(t)
             added += 1
@@ -66,7 +70,7 @@ def resolve_tags(sub_cfg, auto_boost, train_tags=None, taste_tags=None):
     for t in (train_tags or []):
         if added >= n_train:
             break
-        if t in tags:
+        if not ok(t) or t in tags:
             continue
         tags.append(t)
         added += 1
@@ -75,7 +79,7 @@ def resolve_tags(sub_cfg, auto_boost, train_tags=None, taste_tags=None):
     for t in (taste_tags or []):
         if added >= n_taste:
             break
-        if t in tags:
+        if not ok(t) or t in tags:
             continue
         tags.append(t)
         added += 1
