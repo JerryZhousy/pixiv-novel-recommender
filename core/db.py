@@ -180,7 +180,7 @@ def parse_novel(n):
         "is_series": is_series,
         "series_title": series.get("title") or "",
         "create_date": n.get("create_date") or "",
-        "r18": 1 if ("R-18" in tags or "R-18G" in tags) else 0,
+        "r18": 1 if any(features.is_r18_tag(t) for t in tags) else 0,
     }
 
 

@@ -1330,6 +1330,30 @@ def main():
         print(f"{PASS_MARK} 続編希望：非内容标签（不进 tags_str/高价值候选/订阅源），"
               "另作 wish_badge 特征")
 
+        # R-18 / R-18G 是年龄分级标记，不是内容题材（与徽章/愿望标签同类）：
+        # 不进 tags_str、订阅源与候选，分级信息由独立的 r18 特征承载
+        assert not features.is_content_tag("R-18") \
+            and not features.is_content_tag("R-18G"), "分级标记不应算内容标签"
+        assert not features.is_content_tag("R18"), "R18 变体写法也要识别"
+        assert features.is_content_tag("R-18x"), "以 R-18 开头的题材标签不应误伤"
+        rec_r = db.parse_novel(fake_novel(48201, ["R-18", "纯爱"], 101))
+        assert rec_r["r18"] == 1, "R-18 作品仍应标为 r18 特征"
+        X_r = features.build_frame([rec_r], set())
+        toks_r = X_r["tags_str"].iloc[0].split(features.TAG_SEP)
+        assert "R-18" not in toks_r and "纯爱" in toks_r, \
+            f"R-18 混进内容标签: {toks_r}"
+        assert X_r["r18"].iloc[0] == 1, "r18 特征丢失"
+        assert db.parse_novel(fake_novel(48202, ["R18", "奇幻"], 101))["r18"] == 1, \
+            "R18 变体应识别为 r18"
+        tags_r = subscribe.resolve_tags(
+            {"tags": ["R-18", "纯爱"], "auto_from_boost": 1, "min_factor": 1.0,
+             "from_train": 1, "from_taste": 0},
+            {"R-18": 3.0, "奇幻": 2.0}, train_tags=["R-18", "校园"])
+        assert "R-18" not in tags_r and "纯爱" in tags_r and "奇幻" in tags_r, \
+            f"R-18 混进订阅标签: {tags_r}"
+        print(f"{PASS_MARK} R-18/R-18G：年龄分级标记（非内容标签，兼容 R18 写法），"
+              "不进 tags_str/订阅源/候选，分级由 r18 特征承载")
+
         cfg_boost = deepcopy(cfg)
         cfg_boost["recommend"]["boost_tags"] = ["校园"]  # 负样本侧标签，效果可观察
         feed_boost = [fake_novel(31001, ["校园", "日常"], 201)]

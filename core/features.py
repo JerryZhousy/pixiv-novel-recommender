@@ -26,10 +26,20 @@ USERS_BADGE_RE = re.compile(r"(\d{1,6})\s*users入り")
 # 另作 wish_badge 标志特征（被读者催更往往是人气/质量的正向信号，让模型自行学习）
 WISH_TAGS = frozenset({"続編希望"})
 
+# 年龄分级标记（R-18 / R-18G，兼容 R18/R18G 等写法）：描述的是受众限制而不是
+# 作品题材，因此同样不算内容标签——分级信息由独立的 r18 特征承载
+R18_TAG_RE = re.compile(r"^r-?18g?$", re.IGNORECASE)
+
+
+def is_r18_tag(tag):
+    """是否为 R-18 / R-18G 这类年龄分级标记（容忍 R18/R18G 写法）。"""
+    return bool(R18_TAG_RE.match(str(tag or "").strip()))
+
 
 def is_content_tag(tag):
     t = str(tag or "").strip()
-    return not USERS_BADGE_RE.search(t) and t not in WISH_TAGS
+    return (not USERS_BADGE_RE.search(t) and t not in WISH_TAGS
+            and not is_r18_tag(t))
 
 
 def extract_users_badge(tags):
