@@ -159,11 +159,18 @@ def crawl_new(conn, client, cfg, tags, run_id=None):
     return crawled
 
 
-def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None):
-    """给未评分的订阅作品打分，返回按分数降序、过滤屏蔽后的展示项。
+def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
+                           window_days=None):
+    """给订阅候选打分，返回按分数降序、过滤屏蔽后的展示项。
 
-    max_items 限制展示数量（取分数最高的前 N 部）：窗口回看多天后订阅候选可能
-    累积到数百部，不设上限会让报告过长；None/0 表示不限。
+    候选 = 窗口内（window_days 天前至今首次入库）且 label=NULL（你还没处理）的
+    订阅作品，分两组：
+      - **没展示过的**（无评分）优先占位：新抓到的先看
+      - **展示过但一直没处理的**（有评分）按分数补位：报告不会只剩新抓的一两条，
+        积压的候选仍然可见、可以继续处理
+    window_days 限定"订阅新作"的时间范围（与抓取窗口一致），避免陈年旧作一直占位。
+    max_items 限制展示数量（None/0 不限）；只有真正进入报告、且此前未记分的作品
+    才记分（=已曝光），被截断的留待下次。
     """
     import json
 
@@ -172,10 +179,17 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None)
 
     boost_map = boost_map or {}
 
-    rows = conn.execute(
-        """SELECT n.* FROM novels n LEFT JOIN scores s ON s.novel_id = n.novel_id
-           WHERE n.label_source = 'subscription' AND s.novel_id IS NULL"""
-    ).fetchall()
+    sql = """SELECT n.*, (s.novel_id IS NOT NULL) AS scored
+             FROM novels n LEFT JOIN scores s ON s.novel_id = n.novel_id
+             WHERE n.label_source = 'subscription' AND n.label IS NULL"""
+    params = []
+    if window_days:
+        since = (datetime.now().date()
+                 - timedelta(days=int(window_days))).isoformat()
+        sql += " AND n.first_seen >= ?"
+        params.append(since)
+    sql += " ORDER BY scored ASC, s.score DESC"   # 没展示过的优先
+    rows = conn.execute(sql, params).fetchall()
     if not rows:
         return []
 
@@ -197,17 +211,20 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None)
         item = to_item(rec, score, matched)
         item["boost_tags"] = matched_boost
         item["boosted"] = bool(matched_boost)
+        item["scored"] = bool(rec.get("scored"))   # 内部标记：排序与记分判定用
         items.append(item)
 
-    items.sort(key=lambda i: -i["score"])
+    # 没展示过的排在前面（新作品先看），组内按分数；已展示未处理的随后补位
+    items.sort(key=lambda i: (bool(i.get("scored")), -i["score"]))
     if max_items and len(items) > int(max_items):
-        print(f"[订阅] 候选 {len(items)} 部，只展示分数最高的 {int(max_items)} 部"
-              f"（subscribe.max_items 可调）")
+        print(f"[订阅] 候选 {len(items)} 部，只展示 {int(max_items)} 部"
+              f"（新抓到的优先，subscribe.max_items 可调）")
         items = items[:int(max_items)]
-    # 只有真正进入报告的作品才记分（= 已曝光）：被 max_items 截掉的这次不记分，
-    # 否则它们会被永久"消费"掉、用户再也看不到（历史上一批订阅作品就是这样消失的）
+    # 只有真正进入报告、且此前没记分的作品才记分（= 已曝光）：被 max_items 截掉的
+    # 这次不记分，否则它们会被永久"消费"掉、再也看不到（历史上就是这样消失的）
     for it in items:
-        db.record_score(conn, it["novel_id"], it["score"], it["blocked_by"])
+        if not it.pop("scored", False):
+            db.record_score(conn, it["novel_id"], it["score"], it["blocked_by"])
     conn.commit()
 
     pool_scores = [i["score"] for i in items]

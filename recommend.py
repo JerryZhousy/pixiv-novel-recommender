@@ -28,15 +28,32 @@ def resolve_blocked_tags(cfg):
 
 
 def normalize_boost(rec_cfg):
-    """boost_tags 支持两种写法：["A","B"]（统一倍率）或 {"A": 3.0}（各自倍率）。
+    """boost_tags 支持三种写法，返回 {标签: 倍率}：
 
-    返回 {标签: 倍率}。
+      - 列表 + boost_factor：["A", "B"] → {A: f, B: f}（统一倍率）
+      - 映射：{A: 3.0, B: 1.5}（各自倍率）
+      - 映射的列表：[{A: 3.0}, {B: 1.5}]——宽容写法，逐项合并；
+        否则 dict 会被 str() 成 "{'A': 3.0}" 这种假标签名，倍率静默失效
     """
     bt = rec_cfg.get("boost_tags") or []
     factor = float(rec_cfg.get("boost_factor", 2.0))
     if isinstance(bt, dict):
         return {str(k).strip(): float(v) for k, v in bt.items() if str(k).strip()}
-    return {str(t).strip(): factor for t in bt if str(t).strip()}
+    out = {}
+    for item in bt:
+        if isinstance(item, dict):
+            for k, v in item.items():
+                k = str(k).strip()
+                try:
+                    if k:
+                        out[k] = float(v)
+                except (TypeError, ValueError):
+                    continue
+            continue
+        t = str(item).strip()
+        if t:
+            out[t] = factor
+    return out
 
 
 def apply_boost(prob, boost_map, matched):
@@ -338,7 +355,8 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
                 print(f"[订阅] 新抓取 {crawled} 部")
             sub_items = subscribe.score_and_render_items(
                 conn, model, blocked_tags, boost_map,
-                max_items=scfg.get("max_items"))
+                max_items=scfg.get("max_items"),
+                window_days=scfg.get("lookback_days", scfg.get("first_days", 30)))
             print(f"[订阅] 本次推荐 {len(sub_items)} 部订阅新作")
         else:
             print("[订阅] 未配置订阅标签（subscribe.tags 或 auto_from_boost）")

@@ -709,6 +709,32 @@ def main():
         conn.commit()
         print(f"{PASS_MARK} 订阅展示上限：max_items 按分数取前 N")
 
+        # 订阅候选不再只看"没展示过的"：展示过但一直没处理的按分数补位
+        # （37001 在前面的断言里已被记分，正好是"展示过但没处理"）
+        sub_re = [i["novel_id"] for i in
+                  subscribe.score_and_render_items(conn, model_t, [], {},
+                                                   window_days=30)]
+        assert 37001 in sub_re,             "已展示但未处理的订阅作品应继续展示（否则报告只剩新抓的一两条）"
+        # 没展示过的新订阅作品排在最前（新作品优先于积压的）
+        db.upsert_novel(conn, fake_novel(37011, ["奇幻"], 101), label=None,
+                        label_source="subscription")
+        conn.commit()
+        sub_new = subscribe.score_and_render_items(conn, model_t, [], {},
+                                                   window_days=30)
+        assert sub_new[0]["novel_id"] == 37011,             f"没展示过的订阅作品应优先: {[i['novel_id'] for i in sub_new[:3]]}"
+        # 窗口外的旧订阅作品不再出现（订阅的是"新作"）
+        conn.execute("UPDATE novels SET first_seen='2020-01-01' WHERE novel_id=37011")
+        conn.commit()
+        sub_old = [i["novel_id"] for i in
+                   subscribe.score_and_render_items(conn, model_t, [], {},
+                                                    window_days=30)]
+        assert 37011 not in sub_old, "窗口外的订阅作品不应再展示"
+        conn.execute("DELETE FROM scores WHERE novel_id=37011")
+        conn.execute("DELETE FROM novels WHERE novel_id=37011")
+        conn.commit()
+        print(f"{PASS_MARK} 订阅候选：没展示过的优先，展示过未处理的补位，"
+              "窗口外的不再出现")
+
         # 作品级缓存：抓到的旧作品若已标注（收藏/反馈）或已评分（展示过），
         # 直接用库里的缓存跳过写入——搜索照常，省下的是重复处理
         db.upsert_novel(conn, fake_novel(37007, ["奇幻"], 101),
@@ -1170,6 +1196,7 @@ def main():
         assert normalize_boost({"boost_tags": ["A", "B"], "boost_factor": 2.5}) == \
             {"A": 2.5, "B": 2.5}
         assert normalize_boost({"boost_tags": {"A": 3.0}}) == {"A": 3.0}
+        assert normalize_boost({"boost_tags": [{"A": 3.0}, {"B": 5.0}]}) == ({"A": 3.0, "B": 5.0}), "字典列表写法应逐项合并（否则会变成假标签名）"
         print(f"{PASS_MARK} boost 赔率加权与配置解析")
 
         # ---- 3.52 slate 多样性（MMR+作者配额）与分档 ----
