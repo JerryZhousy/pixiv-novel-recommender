@@ -17,8 +17,11 @@
   .wrap{max-width:640px;margin:0 auto;padding:14px 12px 8px}
   header h1{font-size:19px;margin:0 0 6px}
   .meta{color:#666;font-size:13px;margin-bottom:14px;line-height:1.6}
+  /* content-visibility:auto 让屏幕外的卡片完全跳过布局/绘制（含切回页面时的重栅格化），
+     contain-intrinsic-size 提供占位高度避免滚动条跳动；auto 会记住已渲染卡片的真实高度 */
   .card{background:#fff;border-radius:12px;padding:12px 14px;margin-bottom:12px;
-        box-shadow:0 1px 3px rgba(0,0,0,.08);position:relative}
+        box-shadow:0 1px 3px rgba(0,0,0,.08);position:relative;
+        content-visibility:auto;contain-intrinsic-size:auto 220px}
   .toprow{display:flex;gap:8px;align-items:flex-start;padding-right:34px}
   .rank{font-size:16px;font-weight:700;color:#98a1ad;flex:none;min-width:24px;padding-top:2px}
   .title{font-size:16px;font-weight:600;line-height:1.45;overflow-wrap:anywhere}

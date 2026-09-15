@@ -456,6 +456,14 @@ def main():
             assert "sendFb" in html_srv and "测试小说" in html_srv, "服务器返回的报告异常"
             assert "window.FB_TOKEN" in html_srv, "报告未注入打分令牌"
 
+            # HTTP/1.1 + Content-Length：浏览器可复用连接、明确响应体长度
+            #（HTTP/1.0 每次请求重开 TCP，且靠读到 EOF 判定结束）
+            resp_h = urllib.request.urlopen(f"http://127.0.0.1:{port}/health")
+            body_h = resp_h.read()
+            assert resp_h.version == 11, f"响应应为 HTTP/1.1: {resp_h.version}"
+            assert resp_h.getheader("Content-Length") == str(len(body_h)), \
+                "响应缺少正确的 Content-Length"
+
             # 手机版路由 /m：同样的 token 鉴权与令牌注入，返回的是触屏布局
             html_m = urllib.request.urlopen(
                 f"http://127.0.0.1:{port}/m?token={token}").read().decode("utf-8")

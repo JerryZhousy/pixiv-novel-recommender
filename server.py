@@ -104,7 +104,7 @@ def access_urls(port=None, mobile=False):
     mobile=True 生成手机版页面（/m）的地址，启动横幅的二维码指向它。
     """
     cfg = settings.load_config()
-    port = int(port or cfg["output"].get("serve_port", 8765))
+    port = int(cfg["output"].get("serve_port", 8765)) if port is None else int(port)
     token = _load_token()
     prefix = "/m" if mobile else "/"
     urls = [f"http://127.0.0.1:{port}{prefix}?token={token}"]
@@ -162,7 +162,8 @@ def _open_file(path):
 def make_server(port=None, db_path=None, report_path=None):
     cfg = settings.load_config()
     ocfg = cfg["output"]
-    port = int(port or ocfg.get("serve_port", 8765))
+    # 注意 port=0 是"让系统分配随机空闲端口"（冒烟测试用），不能被 `or` 当成未提供
+    port = int(ocfg.get("serve_port", 8765)) if port is None else int(port)
     listen = (ocfg.get("listen") or "localhost").lower()
     host = "0.0.0.0" if listen == "lan" else "127.0.0.1"
     token = _load_token()
@@ -170,9 +171,16 @@ def make_server(port=None, db_path=None, report_path=None):
     mobile_path = settings.mobile_report_path(report_path)
 
     class Handler(BaseHTTPRequestHandler):
-        def _headers(self, code=200, ctype="application/json; charset=utf-8"):
+        # HTTP/1.1 + 每条响应带 Content-Length：浏览器可复用 TCP 连接，响应体长度也
+        # 明确（HTTP/1.0 每次请求都要重开连接、且靠读到 EOF 判定结束）
+        protocol_version = "HTTP/1.1"
+
+        def _headers(self, code=200, ctype="application/json; charset=utf-8",
+                     length=None):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            if length is not None:
+                self.send_header("Content-Length", str(length))
             # 仅允许 pixiv 页面上的插件脚本跨域上报（报告页是同源请求，无需 CORS）；
             # 不用 * ，避免任意网页都能带着泄露的 token 调用接口
             self.send_header("Access-Control-Allow-Origin", "https://www.pixiv.net")
@@ -182,8 +190,9 @@ def make_server(port=None, db_path=None, report_path=None):
             self.end_headers()
 
         def _json(self, obj, code=200):
-            self._headers(code)
-            self.wfile.write(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self._headers(code, length=len(body))
+            self.wfile.write(body)
 
         def _authorized(self, query, body=None):
             supplied = (query.get("token") or [""])[0] or (body or {}).get("token") or ""
@@ -221,8 +230,9 @@ def make_server(port=None, db_path=None, report_path=None):
                 # 注入 token，页面上的打分按钮才能通过鉴权
                 html = html.replace("</head>",
                                     f'<script>window.FB_TOKEN={json.dumps(token)}</script></head>')
-                self._headers(200, "text/html; charset=utf-8")
-                self.wfile.write(html.encode("utf-8"))
+                body = html.encode("utf-8")
+                self._headers(200, "text/html; charset=utf-8", length=len(body))
+                self.wfile.write(body)
             else:
                 self._json({"error": "not found"}, 404)
 

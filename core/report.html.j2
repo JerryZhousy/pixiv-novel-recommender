@@ -8,8 +8,11 @@
   .wrap{max-width:880px;margin:0 auto;padding:24px 16px 40px}
   header h1{font-size:20px;margin:0 0 6px}
   .meta{color:#666;font-size:13px;margin-bottom:18px;line-height:1.6}
+  /* content-visibility:auto 让屏幕外的卡片完全跳过布局/绘制（含窗口切回时的重栅格化），
+     contain-intrinsic-size 提供占位高度避免滚动条跳动；auto 会记住已渲染卡片的真实高度 */
   .card{background:#fff;border-radius:10px;padding:14px 16px;margin-bottom:10px;
-        box-shadow:0 1px 3px rgba(0,0,0,.08);display:flex;gap:14px;align-items:flex-start}
+        box-shadow:0 1px 3px rgba(0,0,0,.08);display:flex;gap:14px;align-items:flex-start;
+        content-visibility:auto;contain-intrinsic-size:auto 180px}
   .rank{font-size:18px;font-weight:700;color:#98a1ad;width:34px;flex:none;text-align:right;padding-top:2px}
   .main{flex:1;min-width:0}
   .title{font-size:16px;font-weight:600;line-height:1.4}
