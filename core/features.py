@@ -36,10 +36,35 @@ def is_r18_tag(tag):
     return bool(R18_TAG_RE.match(str(tag or "").strip()))
 
 
+# 元数据标记：语言 / 篇幅 / 原创性 / 时代设定——描述作品的"属性"而不是"题材"，
+# 与徽章（users入り）、愿望标签（続編希望）、分级（R-18）同类。不排除它们的话，
+# 模型会学到"看到短編/中國語就判负"（这些标记在随机负样本里高频出现），
+# 把真正的题材信号淹没。配置里的额外项（train.non_content_tags）另行注入。
+META_TAGS = frozenset({
+    # 语言
+    "中國語", "中国语", "中文", "中文繁體", "繁體中文", "简体中文", "Chinese",
+    # 篇幅
+    "短編", "短篇", "長編", "长篇", "連載", "连载", "完結", "完结", "読切",
+    # 原创性 / 媒介
+    "創作", "オリジナル", "原创", "二次創作", "二次创作", "版権", "派生作品",
+    # 时代设定（pixiv 官方 genre，可按需在 config 里增删）
+    "現代", "现代",
+})
+_extra_non_content = frozenset()
+
+
+def set_non_content_tags(tags):
+    """注入配置里的额外非内容标签（train.non_content_tags），由 load_config 调用。"""
+    global _extra_non_content
+    _extra_non_content = frozenset(
+        str(t).strip() for t in (tags or []) if str(t).strip())
+
+
 def is_content_tag(tag):
     t = str(tag or "").strip()
     return (not USERS_BADGE_RE.search(t) and t not in WISH_TAGS
-            and not is_r18_tag(t))
+            and not is_r18_tag(t) and t not in META_TAGS
+            and t not in _extra_non_content)
 
 
 def extract_users_badge(tags):

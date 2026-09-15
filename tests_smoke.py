@@ -914,7 +914,7 @@ def main():
 
         # ---- 3.47c 简单负样本：自动补充"过于频繁"的标签为检索词（不联网）----
         # 语料 100 行（60 正 / 40 负，p0=0.6，中性带 [0.5,1.2]×p0 → 收藏率 [0.3,0.72]）：
-        #   短篇 100/60（通用，=手写词）｜通用A/通用B 40/18（中性带，应入选）
+        #   短篇 100/60（篇幅标记，现被 is_content_tag 排除）｜通用A/通用B 40/18（应入选）
         #   屏蔽名 20/8（中性带，验证屏蔽名显式排除）｜心头好 30/30（>上界，排除）
         #   讨厌词 30/3（<下界，排除）｜零收藏 25/0（lift=0，排除）
         #   罕见 10/6（在带内但 <min_support，排除）｜50users入り 40/18（徽章，排除）
@@ -939,12 +939,12 @@ def main():
               "easy_negative_auto_min_support": 20, "easy_negative_auto_max_lift": 1.2,
               "easy_negative_auto_min_lift": 0.5}
         got = collect_data.auto_negative_tags(rows_a, {"collect": cc}, [])
-        assert got == ["短篇", "通用A", "通用B", "屏蔽名"], f"自动检索词挑选错误: {got}"
+        assert got == ["通用A", "通用B", "屏蔽名"], f"自动检索词挑选错误: {got}"
         assert collect_data.auto_negative_tags(rows_a, {"collect": cc}, []) == got, \
             "同一输入两次结果应同序（确定性）"
         got2 = collect_data.auto_negative_tags(
             rows_a, {"collect": dict(cc, easy_negative_auto_tags=2)}, [])
-        assert got2 == ["短篇", "通用A"], f"n_auto 截断错误: {got2}"
+        assert got2 == ["通用A", "通用B"], f"n_auto 截断错误: {got2}"
         # 小语料冷启动：N=10 时 ratio×N=2 没有意义，min_support=20 应挡住全部
         # （load_labeled 走 label 索引不保证行序，按 novel_id 显式取前 10 部正样本）
         rows_small = [r for r in rows_a if 60000 <= r["novel_id"] < 60010]
@@ -953,12 +953,12 @@ def main():
             rows_small, {"collect": cc}, []) == [], "小语料应被 min_support 挡住"
         got3 = collect_data.auto_negative_tags(
             rows_small, {"collect": dict(cc, easy_negative_auto_min_support=1)}, [])
-        assert got3 == ["心头好", "短篇", "通用A", "通用B"], \
+        assert got3 == ["心头好", "通用A", "通用B"], \
             f"降低 min_support 后应放行（证明上一步是下限在起作用）: {got3}"
         # 屏蔽标签名显式排除：blocked_tags_as_negatives=true 时屏蔽作品进统计，
         # 屏蔽名本身（在带内）也不能入选
         got4 = collect_data.auto_negative_tags(rows_a, {"collect": cc}, ["屏蔽名"])
-        assert got4 == ["短篇", "通用A", "通用B"], f"屏蔽名应被显式排除: {got4}"
+        assert got4 == ["通用A", "通用B"], f"屏蔽名应被显式排除: {got4}"
         rows_l = db.load_labeled(conn_e, exclude_blocked=True, blocked_tags=["屏蔽名"])
         assert len(rows_l) == 80 and "屏蔽名" not in \
             collect_data.auto_negative_tags(rows_l, {"collect": cc}, ["屏蔽名"]), \
@@ -971,10 +971,10 @@ def main():
             return collect_data.easy_negative_search_words(
                 cfg_e, rows_a if rows is None else rows, blocked or [])
 
-        assert _words(["短篇"], 3) == ["短篇", "通用A", "通用B"], \
+        assert _words(["短篇"], 3) == ["短篇", "通用A", "通用B", "屏蔽名"], \
             "检索词池合并错误（手写词在前、自动词去重）"
         assert _words(["短篇"], 0) == ["短篇"], "auto=0 应关闭自动补充"
-        assert _words([], 3) == ["短篇", "通用A", "通用B"], \
+        assert _words([], 3) == ["通用A", "通用B", "屏蔽名"], \
             "无手写词时全部自动补充（合格标签不足 n_auto 时有多少给多少）"
         conn_e.close()
         print(f"{PASS_MARK} 简单负样本：自动补充高频通用标签为检索词"
@@ -1355,6 +1355,19 @@ def main():
             f"R-18 混进订阅标签: {tags_r}"
         print(f"{PASS_MARK} R-18/R-18G：年龄分级标记（非内容标签，兼容 R18 写法），"
               "不进 tags_str/订阅源/候选，分级由 r18 特征承载")
+
+        # 元数据标记（语言/篇幅/原创/时代设定）不是内容题材；配置可追加自己的
+        for _t in ("中國語", "創作", "現代", "短編", "オリジナル", "長編", "完結"):
+            assert not features.is_content_tag(_t), f'{_t} 应算元数据标记'
+        assert features.is_content_tag("NTR") and features.is_content_tag("純愛"), \
+            "真题材标签不应被元数据规则误伤"
+        features.set_non_content_tags(["自定义标记"])
+        assert not features.is_content_tag("自定义标记"), "配置追加的非内容标签未生效"
+        assert features.is_content_tag("純愛"), "追加不应影响其他标签"
+        features.set_non_content_tags([])     # 复位，避免影响后续断言
+        assert features.is_content_tag("自定义标记"), "复位失败"
+        print(f"{PASS_MARK} 元数据标记：语言/篇幅/原创/时代（中國語/創作/現代/短編 等）"
+              "不算内容标签，train.non_content_tags 可追加")
 
         cfg_boost = deepcopy(cfg)
         cfg_boost["recommend"]["boost_tags"] = ["校园"]  # 负样本侧标签，效果可观察

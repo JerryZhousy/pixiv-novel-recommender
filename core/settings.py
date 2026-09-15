@@ -45,6 +45,9 @@ DEFAULTS = {
     "train": {
         "model": "two_tower",
         "top_authors": 100,
+        # 额外的"非内容标签"（语言/篇幅/原创等元数据标记，除内置表之外的补充）：
+        # 这些标签不进内容特征、订阅源与高价值候选
+        "non_content_tags": [],
         "cv_folds": 5,
         "logreg_c": 1.0,
         # 简介 char n-gram 特征：实测（本机数据）对时间切分 AUC 无增益且略负，
@@ -140,12 +143,17 @@ def load_config(path=None):
     """读取 config.yaml，缺省键用内置默认值补齐。"""
     import yaml
 
+    from . import features
+
     path = Path(path) if path else PROJECT_ROOT / "config.yaml"
     cfg = {}
     if path.exists():
         with open(path, "r", encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
-    return _merge(DEFAULTS, cfg)
+    cfg = _merge(DEFAULTS, cfg)
+    # 把配置里的额外非内容标签注入特征层（is_content_tag 是全局判定）
+    features.set_non_content_tags((cfg.get("train") or {}).get("non_content_tags"))
+    return cfg
 
 
 def report_path(cfg):
