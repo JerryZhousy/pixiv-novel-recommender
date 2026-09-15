@@ -504,6 +504,26 @@ def main():
             finally:
                 srv.db.record_feedback = orig_rf
 
+            # 标签屏蔽名单：需登录；add/remove 落盘并回传完整名单
+            from core import blocklist
+            _post("/api/tag_block", {"add": ["日文标签X"], "password": password})
+            assert "日文标签X" in blocklist.load(), "tag_block 未落盘"
+            resp_blk = json.loads(_post("/api/tag_block",
+                                        {"remove": ["日文标签X"], "password": password}))
+            assert "日文标签X" not in resp_blk["blocked_tags"], "tag_block 取消屏蔽失败"
+            try:
+                _post("/api/tag_block", {"add": ["x"]})
+                assert False, "未登录 tag_block 应被拒绝"
+            except urllib.error.HTTPError as e:
+                assert e.code == 403, f"未登录 tag_block 应 403: {e.code}"
+            # 报告页注入了当前屏蔽名单，弹窗据此标出已屏蔽标签
+            _post("/api/tag_block", {"add": ["注入标签Y"], "password": password})
+            html_blk = urllib.request.urlopen(urllib.request.Request(
+                f"{base}/", headers={"Cookie": cookie})).read().decode("utf-8")
+            assert "window.BLOCKED_TAGS" in html_blk and '"注入标签Y"' in html_blk, \
+                "报告页未注入 BLOCKED_TAGS"
+            blocklist.update(remove=["注入标签Y"])
+
             # HTTP/1.1 + Content-Length：浏览器可复用连接、明确响应体长度
             #（HTTP/1.0 每次请求重开 TCP，且靠读到 EOF 判定结束）
             resp_h = urllib.request.urlopen(f"{base}/health")
@@ -513,7 +533,7 @@ def main():
                 "响应缺少正确的 Content-Length"
         finally:
             httpd.shutdown()
-        print(f"{PASS_MARK} 反馈服务器：密码登录 / 会话 Cookie / 插件密码上报 / 异常转 500 / 电脑版+手机版报告页全部可用")
+        print(f"{PASS_MARK} 反馈服务器：密码登录 / 会话 Cookie / 插件密码上报 / 标签屏蔽 / 异常转 500 / 电脑版+手机版报告页全部可用")
 
         # ---- 3.46 订阅标签：增量抓取 + 独立区块推荐 ----
         import subscribe
@@ -604,6 +624,25 @@ def main():
             "手机版推荐/订阅未分面板"
         print(f"{PASS_MARK} 订阅标签：增量抓取/游标窗口/独立区块推荐 + 四档打分按钮")
         print(f"{PASS_MARK} 报告分页：推荐与订阅标签拆成可切换面板（电脑版+手机版）")
+
+        # ---- 标签屏蔽名单：报告页 🏷 按钮写入 data/blocked_tags.yaml，与 config 合并 ----
+        from core import blocklist
+        assert blocklist.update(add=["甲", "乙"]) == ["甲", "乙"]
+        assert blocklist.update(add=["乙", "丙"]) == ["甲", "乙", "丙"], "去重失败"
+        assert blocklist.update(remove=["乙"]) == ["甲", "丙"], "删除失败"
+        assert blocklist.load() == ["甲", "丙"]
+        cfg_blk = deepcopy(cfg)
+        cfg_blk["recommend"]["blocked_tags"] = ["R-18"]
+        assert recommend.resolve_blocked_tags(cfg_blk) == ["R-18", "甲", "丙"], \
+            "config 与补充名单未合并"
+        blocklist.update(remove=["甲", "丙"])
+        html_btn = recommend.render_report(cfg, rec_items, [], 0, None, [])
+        assert "openTagModal" in html_btn and 'id="tagmodal"' in html_btn \
+            and "屏蔽标签" in html_btn, "报告缺少 🏷 标签屏蔽按钮/弹窗"
+        html_btn_m = recommend.render_report(cfg, rec_items, [], 0, None, [], mobile=True)
+        assert "openTagModal" in html_btn_m and 'id="tagmodal"' in html_btn_m, \
+            "手机版缺少 🏷 标签屏蔽按钮/弹窗"
+        print(f"{PASS_MARK} 标签屏蔽名单：🏷 弹窗写入 + 与 config.blocked_tags 合并生效")
 
         # ---- 3.47 采集分页：search_novels 参数正确、novel_new 游标翻页（不联网）----
         from core.pixiv_client import PixivClient

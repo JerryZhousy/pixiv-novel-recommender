@@ -13,8 +13,18 @@ import joblib
 import yaml
 from jinja2 import Environment, FileSystemLoader
 
-from core import db, features, settings
+from core import blocklist, db, features, settings
 from core.pixiv_client import PixivClient
+
+
+def resolve_blocked_tags(cfg):
+    """屏蔽标签 = config.yaml 的 recommend.blocked_tags + 报告页「🏷」点选的补充名单。"""
+    tags = [t.strip() for t in (cfg["recommend"].get("blocked_tags") or [])
+            if t and t.strip()]
+    for t in blocklist.load():
+        if t not in tags:
+            tags.append(t)
+    return tags
 
 
 def normalize_boost(rec_cfg):
@@ -242,7 +252,7 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
         client.login()
         feed = client.recommended(int(cfg["recommend"]["pages"]))
 
-    blocked_tags = [t.strip() for t in cfg["recommend"]["blocked_tags"] if t and t.strip()]
+    blocked_tags = resolve_blocked_tags(cfg)
     if blocked_tags:
         print(f"[屏蔽] 生效的屏蔽标签：{blocked_tags}")
     manual = normalize_boost(cfg["recommend"])

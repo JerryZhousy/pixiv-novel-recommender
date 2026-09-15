@@ -35,6 +35,31 @@
   .tags{margin:8px 0 0;display:flex;flex-wrap:wrap;gap:6px}
   .tag{font-size:12px;background:#eef1f6;border-radius:4px;padding:3px 9px;color:#445}
   .tag.r18t{background:#fde8e8;color:#c0392b}
+  .tagmanage{font-size:12px;border:1px dashed #c3ccd8;background:#fff;border-radius:4px;
+             padding:3px 9px;cursor:pointer;color:#667;line-height:1.4}
+  .tagmanage:active{background:#f0f3f8}
+  /* 标签管理弹窗：展示作品全部标签，多选后屏蔽/取消屏蔽 */
+  .tagmodal{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.45);
+            display:flex;align-items:center;justify-content:center;padding:14px}
+  .tagmodal[hidden]{display:none}
+  .tagmodal-box{background:#fff;border-radius:12px;width:min(560px,94vw);max-height:82vh;
+                display:flex;flex-direction:column;box-shadow:0 6px 30px rgba(0,0,0,.3)}
+  .tagmodal-head{display:flex;align-items:center;gap:10px;padding:14px 16px;
+                 border-bottom:1px solid #eef1f6;font-size:15px}
+  .tagmodal-head b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .tagmodal-head button{border:0;background:none;font-size:16px;cursor:pointer;color:#888}
+  .tagmodal-hint{padding:8px 16px;color:#888;font-size:12px;line-height:1.6}
+  .tagmodal-tags{padding:6px 16px 14px;overflow:auto;display:flex;flex-wrap:wrap;gap:8px}
+  .mtag{font-size:14px;border:1px solid #d8dde5;background:#fff;border-radius:8px;
+        padding:8px 12px;cursor:pointer;color:#445}
+  .mtag:active{background:#f0f3f8}
+  .mtag.blocked{background:#fdecec;border-color:#e08b8b;color:#c0392b;text-decoration:line-through}
+  .mtag.sel{outline:2px solid #1a73e8;background:#e8f0fd;border-color:#1a73e8;color:#1a56b8}
+  .tagmodal-foot{display:flex;justify-content:flex-end;gap:10px;padding:12px 16px;
+                 border-top:1px solid #eef1f6}
+  .tagmodal-foot button{font-size:15px;border:1px solid #d8dde5;background:#fff;border-radius:8px;
+                        padding:10px 16px;cursor:pointer;color:#445}
+  .tagmodal-foot button.primary{background:#1a73e8;border-color:#1a73e8;color:#fff}
   .stats{font-size:12px;color:#888;margin-top:8px}
   .scoreline{display:flex;align-items:center;gap:8px;margin-top:10px}
   .tier{display:inline-block;font-size:13px;font-weight:700;border-radius:6px;padding:3px 10px}
@@ -120,6 +145,7 @@
       <div class="by">作者：{{ it.author }}</div>
       <div class="tags">
         {% for t in it.tags %}<span class="tag {{ 'r18t' if t in ('R-18','R-18G') }}">{{ t }}</span>{% endfor %}
+        <button type="button" class="tagmanage" onclick="openTagModal(this)">🏷 屏蔽标签</button>
       </div>
       <div class="stats">
         {{ it.text_length }} 字 ｜ 收藏 {{ it.total_bookmarks }} ｜ 浏览 {{ it.total_view }}
@@ -163,6 +189,7 @@
     <div class="by">作者：{{ it.author }}</div>
     <div class="tags">
       {% for t in it.tags %}<span class="tag {{ 'r18t' if t in ('R-18','R-18G') }}">{{ t }}</span>{% endfor %}
+      <button type="button" class="tagmanage" onclick="openTagModal(this)">🏷 屏蔽标签</button>
     </div>
     <div class="stats">
       {{ it.text_length }} 字 ｜ 收藏 {{ it.total_bookmarks }} ｜ 浏览 {{ it.total_view }}
@@ -202,6 +229,21 @@
     不直接成为训练样本。分数由本地训练的口味模型生成，仅供参考。<br>
     <a id="desklink" href="/">💻 切换到电脑版页面</a>（适合宽屏浏览的完整布局）
   </footer>
+</div>
+
+<div id="tagmodal" class="tagmodal" hidden>
+  <div class="tagmodal-box">
+    <div class="tagmodal-head">
+      <b id="tagmodal-title">标签</b>
+      <button type="button" onclick="closeTagModal()" title="关闭">✕</button>
+    </div>
+    <div class="tagmodal-hint">点选标签后点「屏蔽选中」；已屏蔽（红色删除线）的标签再点选可取消屏蔽。下次 recommend.py 生效。</div>
+    <div id="tagmodal-tags" class="tagmodal-tags"></div>
+    <div class="tagmodal-foot">
+      <button type="button" onclick="closeTagModal()">取消</button>
+      <button type="button" class="primary" onclick="applyTagBlock()">屏蔽选中</button>
+    </div>
+  </div>
 </div>
 
 {% if items or sub_items %}

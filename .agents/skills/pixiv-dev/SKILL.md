@@ -20,7 +20,8 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 | `core/settings.py` | 配置默认值 + 路径 | 新配置键必须加进 `DEFAULTS`（用户 yaml 缺键时靠它补齐） |
 | `core/db.py` | SQLite + **全部标签语义** | upsert/反馈/权重/老化的粘性规则都在这，改动要过测试 |
 | `core/features.py` | 特征管道、拼串标签拆分（/ 与 #）、两塔 scorer | 评分特征已**移除发布距今**（防时间混淆），不要加回来 |
-| `core/langfilter.py` | 中文语言过滤（平假名占比判定） | 只用于抓取通道，**收藏永不过滤** |
+| `core/langfilter.py` | 中文语言过滤（平假名占比判定） | 只用于抓取通道，**收藏永不过滤**；标题/简介判不准时不看标签（会误杀中文作品） |
+| `core/blocklist.py` | 报告页「🏷」点选的补充屏蔽标签（data/blocked_tags.yaml） | 与 config.blocked_tags 在 `recommend.resolve_blocked_tags` 合并 |
 | `core/pixiv_client.py` | App API 封装、限速、分页迭代器 | 三个通道的翻页方式不同（next_url/游标/停滞兜底） |
 | `core/web_client.py` | 网页 ajax（PHPSESSID 阅读历史） | 解析尽量宽容，历史格式未公开 |
 | `collect_data.py` | 正样本 + 5 个负样本通道 + 老化转正 | 各通道顺序、`break` 提前结束逻辑有依赖 |
@@ -94,6 +95,9 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 - 报告页打分靠会话 Cookie 鉴权（浏览器在 `/api/login` 输密码后服务器下发
   `pnr_session`），页面脚本不再需要注入 token；插件等直连客户端在请求体里带
   `password`。新 POST 端点记得走 `_authorized`（内部已同时支持 Cookie 和 password）；
+- 卡片「🏷 屏蔽标签」弹窗展示全部标签并 POST `/api/tag_block`（写 `data/blocked_tags.yaml`，
+  经 `recommend.resolve_blocked_tags` 与 config 合并）；已屏蔽名单由 server.py 注入
+  `window.BLOCKED_TAGS`（`</head>` 前插 script）；弹窗逻辑在 `report.script.j2`，两版模板共用；
 - CORS 只放行 `https://www.pixiv.net`（插件上报用），不要放宽为 `*`。
 
 ## 测试（改完必须跑）

@@ -134,3 +134,65 @@ function sendLater(btn) {
       alert('稍后再看失败：' + e.message);
     });
 }
+// 标签管理弹窗：展示作品全部标签，多选后屏蔽/取消屏蔽。
+// 已屏蔽名单由 server.py 注入 window.BLOCKED_TAGS（file:// 打开时为空）。
+var blockedTags = (window.BLOCKED_TAGS || []).slice();
+var tagModalSel = {};  // 标签 → 'add'（待屏蔽）/ 'remove'（待取消屏蔽）
+function isTagBlocked(t) { return blockedTags.indexOf(t) >= 0; }
+function openTagModal(btn) {
+  var card = btn.closest('.card');
+  if (!card) return;
+  var link = card.querySelector('.title a');
+  document.getElementById('tagmodal-title').textContent = link ? link.textContent : '标签';
+  var box = document.getElementById('tagmodal-tags');
+  box.innerHTML = '';
+  tagModalSel = {};
+  var seen = {};
+  card.querySelectorAll('.tags .tag').forEach(function (span) {
+    var t = span.textContent;
+    if (!t || seen[t]) return;
+    seen[t] = 1;
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'mtag' + (isTagBlocked(t) ? ' blocked' : '');
+    b.dataset.tag = t;
+    b.textContent = t;
+    b.addEventListener('click', function () { toggleTagSel(b); });
+    box.appendChild(b);
+  });
+  document.getElementById('tagmodal').hidden = false;
+}
+function toggleTagSel(b) {
+  var t = b.dataset.tag;
+  if (tagModalSel[t]) { delete tagModalSel[t]; b.classList.remove('sel'); return; }
+  tagModalSel[t] = isTagBlocked(t) ? 'remove' : 'add';
+  b.classList.add('sel');
+}
+function closeTagModal() { document.getElementById('tagmodal').hidden = true; }
+function applyTagBlock() {
+  var add = [], remove = [];
+  Object.keys(tagModalSel).forEach(function (t) {
+    (tagModalSel[t] === 'add' ? add : remove).push(t);
+  });
+  if (!add.length && !remove.length) { closeTagModal(); return; }
+  postJSON('/api/tag_block', { add: add, remove: remove })
+    .then(function (d) {
+      blockedTags = d.blocked_tags || blockedTags;
+      window.BLOCKED_TAGS = blockedTags;
+      document.querySelectorAll('#tagmodal-tags .mtag').forEach(function (b) {
+        b.classList.remove('sel');
+        b.classList.toggle('blocked', isTagBlocked(b.dataset.tag));
+      });
+      tagModalSel = {};
+      var msg = [];
+      if (add.length) msg.push('新增 ' + add.length);
+      if (remove.length) msg.push('取消 ' + remove.length);
+      alert('屏蔽标签已更新（' + msg.join('，') + '）。下次 recommend.py 生效。');
+    })
+    .catch(function (e) { alert('更新屏蔽标签失败：' + e.message); });
+}
+// 点击遮罩空白处关闭弹窗
+(function () {
+  var m = document.getElementById('tagmodal');
+  if (m) m.addEventListener('click', function (e) { if (e.target === m) closeTagModal(); });
+})();

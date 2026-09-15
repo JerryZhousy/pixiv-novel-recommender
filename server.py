@@ -11,6 +11,8 @@
   POST /api/feedback_batch→ {"ids": [123...], "verdict": "..."} 批量打分
   POST /api/impression    → {"ids": [123...], "password": "..."} 浏览器插件上报"看到过"的作品
   POST /api/read_later    → {"novel_id": 123} 🔖 稍后再看：加入 pixiv 标记(marker)
+  POST /api/tag_block     → {"add": ["标签"], "remove": ["标签"]} 增删标签屏蔽名单
+                            （写 data/blocked_tags.yaml，与 config 的 blocked_tags 合并生效）
   GET  /health            → 存活检查（无需登录）
 
 访问控制：页面和接口都要登录。密码取自 config.yaml 的 output.password；留空则首次
@@ -37,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from core import db, pixiv_client, settings, web_client
+from core import blocklist, db, pixiv_client, settings, web_client
 
 
 # 「稍后再看」走网页版 rpc_marker.php（官方唯一存活的小说标记写接口；
@@ -362,6 +364,11 @@ def make_server(port=None, db_path=None, report_path=None):
                     else:
                         self._json({"error": "report.html 不存在，请先运行 recommend.py"}, 404)
                         return
+                # 注入当前屏蔽名单：报告页「🏷」弹窗据此标出已屏蔽的标签
+                html_text = html_text.replace(
+                    "</head>",
+                    "<script>window.BLOCKED_TAGS="
+                    f"{json.dumps(blocklist.load(), ensure_ascii=False)}</script></head>")
                 body = html_text.encode("utf-8")
                 self._headers(200, "text/html; charset=utf-8", length=len(body))
                 self.wfile.write(body)
@@ -381,6 +388,12 @@ def make_server(port=None, db_path=None, report_path=None):
                 return
             if not self._authorized(body):
                 self._json({"error": "未登录或密码错误"}, 403)
+                return
+
+            # 标签屏蔽名单（报告页「🏷」弹窗）：不需要数据库，直接写 data/blocked_tags.yaml
+            if u.path == "/api/tag_block":
+                tags = blocklist.update(add=body.get("add"), remove=body.get("remove"))
+                self._json({"ok": True, "blocked_tags": tags})
                 return
 
             conn = None

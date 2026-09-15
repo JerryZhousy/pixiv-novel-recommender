@@ -95,7 +95,7 @@ python get_token.py --code 刚复制的code
 | `recommend.pages` | 每次运行拉多少页推荐流（每页约 30 部）|
 | `recommend.top_n` / `min_score` | 报告展示条数 / 分数阈值（0~1）|
 | `subscribe.tags` / `auto_from_boost` / `from_train` / `from_taste` | **订阅标签**：手动列表 + 自动调权 top N + train 口味前 N + 口味画像（口味塔）标签前 N，见「订阅标签」 |
-| `recommend.blocked_tags` | **标签屏蔽名单**，见下文 |
+| `recommend.blocked_tags` | **标签屏蔽名单**（报告页「🏷」按钮写入 `data/blocked_tags.yaml`，两者合并），见下文 |
 | `recommend.diversity` / `mmr_lambda` / `max_per_author` | 整屏多样性：MMR 重排 + 同作者配额，避免同题材/同作者刷屏 |
 | `recommend.boost_tags` | **高价值标签**，见下文 |
 | `output.local_server` / `serve_port` | 报告以本地服务器打开（👍/👎 可用）/ 端口 |
@@ -309,6 +309,10 @@ recommend:
 ```
 
 - **精确匹配**：区分大小写，必须与作品标签完全一致（如 `R-18`、`R-18G`）
+- **报告页一键屏蔽**：每张卡片有「🏷 屏蔽标签」按钮，点开可看到该作品的全部标签；
+  点选要屏蔽的标签（例如只有日文作品才会用的 `変態洗脳`、`悪堕ち`、`くすぐり`）
+  后点「屏蔽选中」，写入 `data/blocked_tags.yaml`（与 config 的 `blocked_tags` 合并生效）；
+  已屏蔽的标签显示为红色删除线，再点选可取消屏蔽。适合用少量日文标签把日文作品挡掉
 - **拼串标签自动拆分**：Pixiv 上大量 `催眠/洗脑/改造` 这类斜杠拼串、以及
   `熟女#人妻#人母#少妇#巨乳#巨臀#爆乳肥臀#丰满肉体` 这类用 `#` 拼串的标签，都会被拆成
   独立标签再参与匹配/训练（含空格的系列名如 `Fate/Grand Order` 不拆），因此屏蔽组件名
@@ -316,7 +320,7 @@ recommend:
 - 被屏蔽的作品**仍然会打分并入库**，在报告底部的折叠区可以看到它们和命中的标签，方便核对名单
 - `blocked_tags_as_negatives: true` 时，命中屏蔽标签且未收藏的作品在训练时也算负样本
   （把你的显式厌恶喂给模型）；默认关闭，避免与行为负样本混淆
-- 屏蔽名单随时改，只影响之后的报告，不需要重新训练
+- 屏蔽名单随时改，只影响之后的报告（下次 `recommend.py` 生效），不需要重新训练
 
 ## 高价值标签功能（boost_tags）
 
@@ -440,6 +444,7 @@ pixiv-novel-recommender/
 └── data/              # pixiv.db / model.joblib / auto_boost.yaml / report.html
                        # report.mobile.html（运行后生成，手机版打分页）
                        # password（未在 config.yaml 指定登录密码时自动生成）
+                       # blocked_tags.yaml（报告页「🏷」按钮点选的补充屏蔽标签）
                        # skipped_lang.json（语言过滤跳过的作品明细，供人工复核误判）
 ```
 
