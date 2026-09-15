@@ -237,11 +237,16 @@ def pending_recommend_items(conn, model, blocked_tags, boost_map=None,
     """
     boost_map = boost_map or {}
     exclude_ids = exclude_ids or set()
+    # 没在报告里出现过的排前面（展示过的写有 impressions）：推荐流候选远多于
+    # 展示量，这样每轮都能轮到新的一批，而不是高分的那几十部反复占位
     rows = conn.execute(
-        """SELECT n.* FROM novels n JOIN scores s ON s.novel_id = n.novel_id
+        """SELECT n.* FROM novels n
+           JOIN scores s ON s.novel_id = n.novel_id
+           LEFT JOIN impressions i ON i.novel_id = n.novel_id
            WHERE n.label IS NULL
              AND n.label_source IN ('recommended_recent', 'follow_recent', 'new_recent')
-           ORDER BY s.score DESC LIMIT ?""", (int(limit),)).fetchall()
+           ORDER BY (i.novel_id IS NOT NULL) ASC, s.score DESC
+           LIMIT ?""", (int(limit),)).fetchall()
     recs = [dict(r) for r in rows if r["novel_id"] not in exclude_ids]
     if not recs:
         return []
@@ -367,7 +372,6 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
     if extra:
         print(f"[推荐] 补充 {len(extra)} 部历史未处理作品（未读/未评分/未收藏）")
         shown = shown + extra
-    conn.close()
 
     pool = [i for i in shown if i["score"] >= float(cfg["recommend"]["min_score"])]
     pool.sort(key=lambda i: -i["score"])
@@ -388,6 +392,13 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
         better = sum(1 for x in pool_scores if x > it["score"])
         it["beat_pct"] = int(round(100 * (len(pool) - better) / len(pool))) if pool else 0
     blocked_list.sort(key=lambda i: -i["score"])
+
+    # 登记"真的在报告里出现过"（impressions）：这是老化的前提，也是下轮轮换的依据。
+    # 推荐流抓到的作品远多于 top_n，没被展示过的"未收藏"不成立（你没机会看到），
+    # 因此它们不会老化、会留在池子里等下一轮展示（见 db._AGING_NEEDS_SHOWN）
+    db.record_impressions(conn, [i["novel_id"] for i in shown]
+                          + [i["novel_id"] for i in blocked_list])
+    conn.close()
 
     meta = model.get("meta", {})
     auc = meta.get("temporal_auc") or meta.get("cv_auc")

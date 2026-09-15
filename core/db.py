@@ -316,22 +316,40 @@ def classify_feed_item(n, aging_days, channel):
     return None, f"{channel}_recent"
 
 
+# 这些来源的"未收藏"只有在报告里真的展示过之后才算数：
+# 推荐流每次抓几百部、报告只展示 top_n 部，若"抓取即曝光"，没被展示过的作品
+# 会被静默判成"看过但没收藏"——标签是假的，用户也没机会处理。
+_AGING_NEEDS_SHOWN = frozenset({"recommended_recent"})
+
+
 def age_unlabeled(conn, rules):
     """把超过老化窗口仍未标注的作品转正为负样本。
 
     rules: {label_source: 天数}，如 {"follow_recent": 7, "recommended_recent": 7}。
-    返回转正数量。
+    推荐流来源（_AGING_NEEDS_SHOWN）额外要求"在报告里展示过"（impressions 有记录，
+    由 recommend 对真正进入报告的作品写入）；采集类来源（follow/new）按 PU 采样
+    设计仍以抓取为准。返回转正数量。
     """
     aged = 0
     for src, days in rules.items():
-        rows = conn.execute(
-            "SELECT novel_id, create_date FROM novels "
-            "WHERE label IS NULL AND label_source = ?",
-            (src,),
-        ).fetchall()
+        if src in _AGING_NEEDS_SHOWN:
+            # 计时起点是"展示时间"（impressions.first_seen）而不是作品发布时间：
+            # 老作品被展示后也需要完整的处理窗口，否则一展示就立刻到期转负
+            rows = conn.execute(
+                "SELECT n.novel_id, i.first_seen AS since FROM novels n "
+                "JOIN impressions i ON i.novel_id = n.novel_id "
+                "WHERE n.label IS NULL AND n.label_source = ?",
+                (src,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT novel_id, create_date AS since FROM novels "
+                "WHERE label IS NULL AND label_source = ?",
+                (src,),
+            ).fetchall()
         target = src.replace("_recent", "_unbookmarked")
         for r in rows:
-            if _aged(r["create_date"], days):
+            if _aged(r["since"], days):
                 conn.execute(
                     "UPDATE novels SET label=0, label_source=? WHERE novel_id=?",
                     (target, r["novel_id"]),
