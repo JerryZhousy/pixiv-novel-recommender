@@ -294,7 +294,8 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
                 crawled = subscribe.crawl_new(conn, client, cfg, tags, run_id=run_id)
                 print(f"[订阅] 新抓取 {crawled} 部")
             sub_items = subscribe.score_and_render_items(
-                conn, model, blocked_tags, boost_map)
+                conn, model, blocked_tags, boost_map,
+                max_items=scfg.get("max_items"))
             print(f"[订阅] 本次推荐 {len(sub_items)} 部订阅新作")
         else:
             print("[订阅] 未配置订阅标签（subscribe.tags 或 auto_from_boost）")

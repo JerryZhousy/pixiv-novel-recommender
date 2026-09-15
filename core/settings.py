@@ -96,8 +96,13 @@ DEFAULTS = {
         "from_taste": 10,
         # train.py 输出的口味标签至少要在这么多部作品里出现过，避免稀有噪音标签
         "min_train_support": 20,
-        "first_days": 30,
+        # 每次抓取回看的天数：窗口固定为"最近 N 天"（不再只抓上次运行之后），
+        # 天天跑也能在报告里看到整段窗口的新作；隔久了没跑会自动往前推（不漏抓）
+        "lookback_days": 30,
         "max_pages_per_tag": 2,
+        # 订阅区块每次最多展示多少部（按分数取前 N）：窗口回看多天后候选可能累积到
+        # 数百部，不设上限会让报告过长；0=不限
+        "max_items": 300,
     },
     "output": {
         "report_path": "data/report.html",

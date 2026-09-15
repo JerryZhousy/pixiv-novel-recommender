@@ -590,14 +590,32 @@ def main():
         n_crawled = subscribe.crawl_new(conn, fc, cfg_sub, tags)
         assert n_crawled == 2, f"订阅抓取数量错误: {n_crawled}"
         word, kw = fc.calls[0]
-        assert word == "奇幻" and kw.get("sort") == "date_desc"             and kw.get("search_target") == "exact_match_for_tags"             and "start_date" in kw and "end_date" in kw, f"搜索参数错误: {kw}"
+        assert word == "奇幻" and kw.get("sort") == "date_desc"             and kw.get("search_target") == "exact_match_for_tags", f"搜索参数错误: {kw}"
+        from datetime import date, timedelta
+        _today = date.today()
+        lookback = int(cfg_sub["subscribe"]["lookback_days"])
+        assert kw.get("start_date") == \
+            (_today - timedelta(days=lookback)).isoformat() \
+            and kw.get("end_date") == _today.isoformat(), \
+            f"首次抓取应为回看 {lookback} 天的窗口: {kw}"
         row = conn.execute(
             "SELECT label, label_source FROM novels WHERE novel_id=37001").fetchone()
         assert row["label"] is None and row["label_source"] == "subscription",             f"订阅作品应保持未标注: {dict(row)}"
         last = db.get_tag_last_crawl(conn, "奇幻")
         assert last, "游标未记录"
         subscribe.crawl_new(conn, fc, cfg_sub, tags)
-        assert fc.calls[-1][1].get("start_date") == last[:10],             f"增量窗口未沿用游标: {fc.calls[-1][1]}"
+        # 天天跑也固定回看整段窗口，而不是"上次抓取之后"（否则报告只剩最近一天）
+        assert fc.calls[-1][1].get("start_date") == \
+            (_today - timedelta(days=lookback)).isoformat(),             f"窗口未回看整段 lookback_days: {fc.calls[-1][1]}"
+
+        # 游标更早（隔很久没跑）时窗口再往前推，不漏抓
+        db.set_tag_last_crawl(conn, "奇幻",
+                              (_today - timedelta(days=100)).isoformat() + "T00:00:00")
+        subscribe.crawl_new(conn, fc, cfg_sub, tags)
+        assert fc.calls[-1][1].get("start_date") == \
+            (_today - timedelta(days=100)).isoformat(),             f"旧游标应把窗口往前推: {fc.calls[-1][1]}"
+        print(f"{PASS_MARK} 订阅窗口：固定回看 {lookback} 天（非「上次抓取之后」），"
+              "旧游标自动往前推不漏抓")
 
         import joblib
         model_t = joblib.load(model_path)
@@ -638,6 +656,20 @@ def main():
             "手机版推荐/订阅未分面板"
         print(f"{PASS_MARK} 订阅标签：增量抓取/游标窗口/独立区块推荐 + 四档打分按钮")
         print(f"{PASS_MARK} 报告分页：推荐与订阅标签拆成可切换面板（电脑版+手机版）")
+
+        # max_items 展示上限：候选多于上限时按分数取前 N（回看窗口拉长后防报告过长）
+        for _nid in (37005, 37006):
+            db.upsert_novel(conn, fake_novel(_nid, ["奇幻", "战斗"], 101),
+                            label=None, label_source="subscription")
+        conn.commit()
+        capped = subscribe.score_and_render_items(conn, model_t, ["R-18"], {},
+                                                  max_items=1)
+        assert len(capped) == 1, f"max_items=1 未截断: {[i['novel_id'] for i in capped]}"
+        # 清理：临时候选及其评分记录只服务于本断言，避免影响后续段
+        conn.execute("DELETE FROM scores WHERE novel_id IN (37005, 37006)")
+        conn.execute("DELETE FROM novels WHERE novel_id IN (37005, 37006)")
+        conn.commit()
+        print(f"{PASS_MARK} 订阅展示上限：max_items 按分数取前 N")
 
         # ---- 标签屏蔽名单：报告页 🏷 按钮写入 data/blocked_tags.yaml，与 config 合并 ----
         from core import blocklist

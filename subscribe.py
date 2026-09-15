@@ -1,12 +1,14 @@
-"""订阅标签：把"你喜欢的标签"在一段时间内（默认上次抓取之后）的全部新作
-抓回来、打分，在报告里单独成一个区块推荐。
+"""订阅标签：把"你喜欢的标签"在一段时间内的全部新作抓回来、打分，
+在报告里单独成一个区块推荐。
 
 与主推荐流的区别：
   - 来源是标签精确搜索（你主动圈定的口味），不是 Pixiv 推荐算法
   - 抓回来的作品 label=NULL（source=subscription）：它们是主动抓取的候选，
     不是"曝光后未收藏"，因此**不参与训练、不会被老化窗口转负**；
     你之后收藏/打分时才变成正式样本
-  - 抓取增量按标签记录游标（tag_crawls 表），每次只抓上次之后的新作
+  - 抓取窗口固定回看 lookback_days 天（默认 30），而不是"上次抓取之后"：
+    天天跑也能拿到整段窗口内的新作，报告不会只剩最近一天的作品；
+    游标只用于"上次跑得更早"时把窗口再往前推（不漏抓），见 crawl_new
 """
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -87,28 +89,35 @@ def resolve_tags(sub_cfg, auto_boost, train_tags=None, taste_tags=None):
 
 
 def crawl_new(conn, client, cfg, tags, run_id=None):
-    """按标签增量抓取新作（上次抓取之后 / 首次回看 first_days 天）。
+    """按标签抓取窗口内的作品：至少回看 lookback_days 天（默认 30）。
 
-    作品以 label=NULL、source=subscription 入库。返回抓取数量。
-    run_id 记录本次运行批次（首次入库时写入）。
+    窗口起点 = min(上次游标, 今天 - lookback_days)：
+      - 天天跑：起点固定为 lookback_days 天前，报告里是整段窗口的新作，
+        而不是只剩"上次运行到现在"这一天
+      - 隔了很久没跑：起点取更早的游标，不会漏掉这段时间
+    作品以 label=NULL、source=subscription 入库（重复抓到由 upsert 幂等去重）。
+    返回抓取数量；run_id 记录本次运行批次（首次入库时写入）。
     """
     scfg = cfg.get("subscribe") or {}
     today = datetime.now().date()
-    first_days = int(scfg.get("first_days", 30))
+    # lookback_days 是本窗口长度；first_days 是旧键名（语义相同），显式配置仍生效
+    lookback_days = int(scfg.get("lookback_days",
+                                 scfg.get("first_days", 30)) or 30)
     max_pages = int(scfg.get("max_pages_per_tag", 2))
+    window_start = today - timedelta(days=lookback_days)
     crawled = 0
     for tag in tags:
         last = db.get_tag_last_crawl(conn, tag)
+        start = window_start
         if last:
-            start = datetime.fromisoformat(last).date().isoformat()
-        else:
-            start = (today - timedelta(days=first_days)).isoformat()
-        end = today.isoformat()
+            last_date = datetime.fromisoformat(last).date()
+            start = min(last_date, window_start)   # 游标更早则往前推，避免漏抓
+        start_s, end = start.isoformat(), today.isoformat()
         count = 0
         for n in client.search_novels(
                 tag, max_pages=max_pages, sort="date_desc",
                 search_target="exact_match_for_tags",
-                start_date=start, end_date=end):
+                start_date=start_s, end_date=end):
             label = 1 if n.get("is_bookmarked") else None
             db.upsert_novel(conn, n, label=label,
                             label_source="bookmark_feed" if label == 1
@@ -120,12 +129,17 @@ def crawl_new(conn, client, cfg, tags, run_id=None):
             db.set_tag_last_crawl(conn, tag,
                                   datetime.now().isoformat(timespec="seconds"))
         crawled += count
-        print(f"[订阅] 「{tag}」{start} ~ {end}：抓到 {count} 部")
+        print(f"[订阅] 「{tag}」{start_s} ~ {end}：抓到 {count} 部"
+              f"（回看 {lookback_days} 天）")
     return crawled
 
 
-def score_and_render_items(conn, model, blocked_tags, boost_map):
-    """给未评分的订阅作品打分，返回按分数降序、过滤屏蔽后的展示项。"""
+def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None):
+    """给未评分的订阅作品打分，返回按分数降序、过滤屏蔽后的展示项。
+
+    max_items 限制展示数量（取分数最高的前 N 部）：窗口回看多天后订阅候选可能
+    累积到数百部，不设上限会让报告过长；None/0 表示不限。
+    """
     import json
 
     from core import features
@@ -161,6 +175,10 @@ def score_and_render_items(conn, model, blocked_tags, boost_map):
     conn.commit()
 
     items.sort(key=lambda i: -i["score"])
+    if max_items and len(items) > int(max_items):
+        print(f"[订阅] 候选 {len(items)} 部，只展示分数最高的 {int(max_items)} 部"
+              f"（subscribe.max_items 可调）")
+        items = items[:int(max_items)]
     pool_scores = [i["score"] for i in items]
     for it in items:
         it["tier"] = tier_for(it["score"], pool_scores)
