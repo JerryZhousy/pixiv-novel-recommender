@@ -67,6 +67,14 @@
   .batchbar button{min-height:42px;font-size:14px;border:1px solid #d8dde5;background:#fff;
                    border-radius:10px;cursor:pointer;color:#445}
   .batchbar button:active{background:#f0f3f8}
+  /* 推荐 / 订阅标签 两个可切换页面（面板）：默认隐藏非当前面板 */
+  .tabs{display:flex;gap:8px;margin-bottom:12px}
+  .tab{flex:1;font-size:15px;border:1px solid #d8dde5;background:#fff;border-radius:10px;
+       padding:10px;cursor:pointer;color:#556}
+  .tab.active{background:#1a73e8;border-color:#1a73e8;color:#fff}
+  .tab .n{font-size:12px;opacity:.8;margin-left:2px}
+  .panel{display:none}
+  .panel.active{display:block}
   h2.sub{font-size:16px;margin:20px 0 10px}
   details{margin-top:16px;font-size:13px;color:#555;background:#fff;border-radius:12px;
           padding:12px 14px;box-shadow:0 1px 3px rgba(0,0,0,.06)}
@@ -85,7 +93,18 @@
     </div>
   </header>
 
-  {% if items %}
+  {% set has_rec = items|length > 0 %}
+  {% set has_sub = sub_items|length > 0 %}
+  {% if has_rec and has_sub %}
+  <div class="tabs">
+    <button class="tab active" data-panel="rec">📖 推荐 <span class="n">{{ items|length }}</span></button>
+    <button class="tab" data-panel="sub">📬 订阅标签 <span class="n">{{ sub_items|length }}</span></button>
+  </div>
+  {% endif %}
+
+  {% if has_rec or not has_sub %}
+  <div id="panel-rec" class="panel active">
+  {% if has_rec %}
     {% for it in items %}
     <div class="card">
       <input type="checkbox" class="selbox" data-id="{{ it.novel_id }}">
@@ -124,9 +143,12 @@
   {% else %}
     <div class="empty">本次没有符合条件的新作品（可能都被过滤/屏蔽，或推荐流已全部评分过）。</div>
   {% endif %}
+  </div>
+  {% endif %}
 
-  {% if sub_items %}
-  <h2 class="sub">📬 订阅标签新作（{{ sub_items|length }}）</h2>
+  {% if has_sub %}
+  <div id="panel-sub" class="panel{% if not has_rec %} active{% endif %}">
+  {% if not has_rec %}<h2 class="sub">📬 订阅标签新作（{{ sub_items|length }}）</h2>{% endif %}
   {% for it in sub_items %}
   <div class="card">
     <input type="checkbox" class="selbox" data-id="{{ it.novel_id }}">
@@ -160,6 +182,7 @@
     </div>
   </div>
   {% endfor %}
+  </div>
   {% endif %}
 
   {% if blocked_items %}

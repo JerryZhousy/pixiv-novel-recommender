@@ -561,7 +561,28 @@ def main():
         assert "📬 订阅标签新作（1）" in html_sub and "sendFb" in html_sub
         assert 'data-v="not_interested"' in html_sub, "订阅区块缺少 🚫 不感兴趣按钮"
         assert "sendLater" in html_sub, "订阅区块缺少 🔖 稍后再看按钮"
+
+        # 推荐 / 订阅标签 分成两个可切换面板：两段都有内容时出现切换标签，
+        # 推荐默认激活，订阅面板在 DOM 里但初始隐藏（display:none）
+        from recommend import to_item as _to_item
+        _rec = {"novel_id": 38001, "title": "推荐作", "user_name": "作者甲",
+                "tags": json.dumps(["奇幻"]), "text_length": 1000,
+                "total_bookmarks": 10, "total_view": 100,
+                "is_series": False, "r18": False, "series_title": None}
+        rec_items = [_to_item(_rec, 0.8, [])]
+        rec_items[0].update(rank=1, tier="强推", beat_pct=90, boosted=False,
+                            boost_tags=[])
+        html_tabs = recommend.render_report(cfg, rec_items, [], 0, None, sub_items)
+        assert 'class="tabs"' in html_tabs and 'data-panel="rec"' in html_tabs \
+            and 'data-panel="sub"' in html_tabs, "推荐/订阅未分成可切换页面"
+        assert 'id="panel-rec" class="panel active"' in html_tabs, "推荐面板未默认激活"
+        assert 'id="panel-sub" class="panel"' in html_tabs, "订阅面板未渲染"
+        html_tabs_m = recommend.render_report(cfg, rec_items, [], 0, None, sub_items,
+                                              mobile=True)
+        assert 'class="tabs"' in html_tabs_m and 'id="panel-sub"' in html_tabs_m, \
+            "手机版推荐/订阅未分面板"
         print(f"{PASS_MARK} 订阅标签：增量抓取/游标窗口/独立区块推荐 + 四档打分按钮")
+        print(f"{PASS_MARK} 报告分页：推荐与订阅标签拆成可切换面板（电脑版+手机版）")
 
         # ---- 3.47 采集分页：search_novels 参数正确、novel_new 游标翻页（不联网）----
         from core.pixiv_client import PixivClient

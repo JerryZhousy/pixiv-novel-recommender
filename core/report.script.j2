@@ -3,18 +3,42 @@
 // JS 代码里不能出现 jinja 定界符序列（双花括号等），否则渲染时会解析出错。
 // 页面需提供的元素：#selall（全选框，可省略）、#selcount（已选计数）、
 // .selbox（作品勾选框）、.fb（单部作品的按钮组容器）。
+// 「推荐」与「订阅标签」是两个可切换面板（.panel，id=panel-rec / panel-sub），
+// 批量选择只作用于当前可见面板，避免误选到另一个页面里看不见的作品。
 // 手机版按钮是"emoji + 文字"两行结构（文字在 .t span 里），电脑版是纯文本按钮；
 // 读写按钮文字统一走 btnText/setBtnText，两种结构都兼容。
+function activePanel() {
+  return document.querySelector('.panel.active') || document.body;
+}
 var selAll = document.getElementById('selall');
 if (selAll) {
   selAll.addEventListener('change', function () {
-    document.querySelectorAll('.selbox').forEach(function (c) { c.checked = selAll.checked; });
+    activePanel().querySelectorAll('.selbox').forEach(function (c) { c.checked = selAll.checked; });
     updateSelCount();
   });
 }
 document.querySelectorAll('.selbox').forEach(function (c) {
   c.addEventListener('change', updateSelCount);
 });
+document.querySelectorAll('.tab').forEach(function (t) {
+  t.addEventListener('click', function () { switchPanel(t.dataset.panel); });
+});
+function switchPanel(name) {
+  document.querySelectorAll('.panel').forEach(function (p) {
+    p.classList.toggle('active', p.id === 'panel-' + name);
+  });
+  document.querySelectorAll('.tab').forEach(function (t) {
+    t.classList.toggle('active', t.dataset.panel === name);
+  });
+  syncSelAll();
+  updateSelCount();
+}
+function syncSelAll() {
+  if (!selAll) return;
+  var boxes = activePanel().querySelectorAll('.selbox');
+  var checked = activePanel().querySelectorAll('.selbox:checked');
+  selAll.checked = boxes.length > 0 && boxes.length === checked.length;
+}
 function btnText(btn) {
   var t = btn.querySelector('.t');
   return t ? t.textContent : btn.textContent;
@@ -24,13 +48,13 @@ function setBtnText(btn, s) {
   if (t) { t.textContent = s; } else { btn.textContent = s; }
 }
 function updateSelCount() {
-  var n = document.querySelectorAll('.selbox:checked').length;
+  var n = activePanel().querySelectorAll('.selbox:checked').length;
   var el = document.getElementById('selcount');
   if (el) el.textContent = '已选 ' + n + ' 部';
 }
 function getSelectedIds() {
   return Array.prototype.map.call(
-    document.querySelectorAll('.selbox:checked'),
+    activePanel().querySelectorAll('.selbox:checked'),
     function (c) { return parseInt(c.dataset.id, 10); });
 }
 function kindLabel(kind) {
@@ -64,7 +88,7 @@ function sendBatch(kind) {
   if (!ids.length) { alert('请先勾选作品（可点"全选"）'); return; }
   postJSON('/api/feedback_batch', { ids: ids, verdict: kind })
     .then(function (d) {
-      document.querySelectorAll('.selbox:checked').forEach(function (c) { c.checked = false; });
+      activePanel().querySelectorAll('.selbox:checked').forEach(function (c) { c.checked = false; });
       if (selAll) selAll.checked = false;
       updateSelCount();
       document.getElementById('selcount').textContent =

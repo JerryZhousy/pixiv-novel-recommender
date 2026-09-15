@@ -87,6 +87,9 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 ## 配方：改报告/接口
 
 - 模板由 `recommend.render_report` 用 jinja2 渲染，`autoescape=True` 别关；
+- 报告分「推荐」「订阅标签」两个可切换面板（`#panel-rec`/`#panel-sub`，靠 `.tab`
+  切换）；批量选择/全选只作用于当前 `.panel.active`（`report.script.j2` 的
+  `activePanel()`），新增面板时沿用这套约定，否则会误选到隐藏面板里的作品；
 - 报告页打分靠会话 Cookie 鉴权（浏览器在 `/api/login` 输密码后服务器下发
   `pnr_session`），页面脚本不再需要注入 token；插件等直连客户端在请求体里带
   `password`。新 POST 端点记得走 `_authorized`（内部已同时支持 Cookie 和 password）；
