@@ -47,7 +47,9 @@ CREATE TABLE IF NOT EXISTS impressions (
     first_seen TEXT,
     last_seen  TEXT,
     times      INTEGER DEFAULT 1,
-    clicked    INTEGER DEFAULT 0
+    clicked    INTEGER DEFAULT 0,
+    clicked_at TEXT,
+    shown_at   TEXT
 );
 CREATE TABLE IF NOT EXISTS tag_crawls (
     tag        TEXT PRIMARY KEY,
@@ -83,6 +85,10 @@ def connect(db_path=None):
         _ensure_clicked_column(conn)
         conn.execute("PRAGMA user_version = 4")
         conn.commit()
+    if version < 5:
+        _ensure_impression_time_columns(conn)
+        conn.execute("PRAGMA user_version = 5")
+        conn.commit()
     return conn
 
 
@@ -98,6 +104,19 @@ def _ensure_clicked_column(conn):
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(impressions)")}
     if "clicked" not in cols:
         conn.execute("ALTER TABLE impressions ADD COLUMN clicked INTEGER DEFAULT 0")
+
+
+def _ensure_impression_time_columns(conn):
+    """迁移 v5：补 impressions.clicked_at（点击时间）与 shown_at（报告展示时间）。
+
+    两者分开记：shown_at 只用于"这一轮别再重复展示"，不参与老化；
+    clicked_at 才是"真的点开读过"的曝光依据（点击后过窗未收藏才转负）。
+    """
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(impressions)")}
+    if "clicked_at" not in cols:
+        conn.execute("ALTER TABLE impressions ADD COLUMN clicked_at TEXT")
+    if "shown_at" not in cols:
+        conn.execute("ALTER TABLE impressions ADD COLUMN shown_at TEXT")
 
 
 def _expand_tags(tags):
@@ -316,29 +335,30 @@ def classify_feed_item(n, aging_days, channel):
     return None, f"{channel}_recent"
 
 
-# 这些来源的"未收藏"只有在报告里真的展示过之后才算数：
-# 推荐流每次抓几百部、报告只展示 top_n 部，若"抓取即曝光"，没被展示过的作品
-# 会被静默判成"看过但没收藏"——标签是假的，用户也没机会处理。
-_AGING_NEEDS_SHOWN = frozenset({"recommended_recent"})
+# 这些来源的"未收藏"只在**点开链接去读过**（或打过分）之后才算数：
+# 推荐流每次抓几百部、报告只展示 top_n 部，若"抓取/展示即曝光"，你根本没看的
+# 作品会被静默判成"看过但没收藏"——标签是假的，你也永远没机会处理。
+_AGING_NEEDS_CLICKED = frozenset({"recommended_recent"})
 
 
 def age_unlabeled(conn, rules):
     """把超过老化窗口仍未标注的作品转正为负样本。
 
     rules: {label_source: 天数}，如 {"follow_recent": 7, "recommended_recent": 7}。
-    推荐流来源（_AGING_NEEDS_SHOWN）额外要求"在报告里展示过"（impressions 有记录，
-    由 recommend 对真正进入报告的作品写入）；采集类来源（follow/new）按 PU 采样
-    设计仍以抓取为准。返回转正数量。
+    推荐流来源（_AGING_NEEDS_CLICKED）额外要求"点开链接读过"（impressions.clicked_at
+    非空，由报告页点击上报写入），并从点击时间起算；采集类来源（follow/new）按
+    PU 采样设计仍以抓取为准。返回转正数量。
     """
     aged = 0
     for src, days in rules.items():
-        if src in _AGING_NEEDS_SHOWN:
-            # 计时起点是"展示时间"（impressions.first_seen）而不是作品发布时间：
-            # 老作品被展示后也需要完整的处理窗口，否则一展示就立刻到期转负
+        if src in _AGING_NEEDS_CLICKED:
+            # 曝光 = 点开链接去读过：计时从**点击时间**起算，且只有点击过的才进入
+            # 老化——只是出现在报告里不算（你多半没看，判负会误伤）
             rows = conn.execute(
-                "SELECT n.novel_id, i.first_seen AS since FROM novels n "
+                "SELECT n.novel_id, i.clicked_at AS since FROM novels n "
                 "JOIN impressions i ON i.novel_id = n.novel_id "
-                "WHERE n.label IS NULL AND n.label_source = ?",
+                "WHERE n.label IS NULL AND n.label_source = ? "
+                "AND i.clicked_at IS NOT NULL",
                 (src,),
             ).fetchall()
         else:
@@ -509,7 +529,8 @@ def age_impressions(conn, aging_days):
     rows = conn.execute(
         """SELECT i.novel_id, i.first_seen, i.clicked FROM impressions i
            JOIN novels n ON n.novel_id = i.novel_id
-           WHERE n.label IS NULL AND n.tags != '[]'"""
+           WHERE n.label IS NULL AND n.tags != '[]'
+             AND i.first_seen IS NOT NULL"""   # 只有插件上报过"看到过"的才老化
     ).fetchall()
     converted = 0
     for r in rows:
@@ -537,13 +558,35 @@ def record_click(conn, novel_id):
         return
     now = now_iso()
     conn.execute(
-        "INSERT INTO impressions(novel_id, first_seen, last_seen, times, clicked) "
-        "VALUES(?,?,?,1,1) "
-        "ON CONFLICT(novel_id) DO UPDATE SET last_seen=excluded.last_seen, "
-        "times=times+1, clicked=1",
-        (nid, now, now),
+        "INSERT INTO impressions(novel_id, clicked, clicked_at) VALUES(?,1,?) "
+        "ON CONFLICT(novel_id) DO UPDATE SET clicked=1, "
+        "clicked_at=COALESCE(impressions.clicked_at, excluded.clicked_at)",
+        (nid, now),
     )
     conn.commit()
+
+
+def record_shown(conn, novel_ids):
+    """登记"在报告里展示过"（只用于轮换，不算曝光）。
+
+    与 record_impressions（插件上报"看到过"）分开：展示不等于用户看过，
+    所以不写 first_seen/times（那会触发 title_skipped 老化），只更新 shown_at。
+    """
+    now = now_iso()
+    n = 0
+    for nid in novel_ids or []:
+        try:
+            nid = int(nid)
+        except (TypeError, ValueError):
+            continue
+        conn.execute(
+            "INSERT INTO impressions(novel_id, shown_at) VALUES(?,?) "
+            "ON CONFLICT(novel_id) DO UPDATE SET shown_at=excluded.shown_at",
+            (nid, now),
+        )
+        n += 1
+    conn.commit()
+    return n
 
 
 def get_tag_last_crawl(conn, tag):

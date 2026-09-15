@@ -198,8 +198,8 @@ def main():
                                          create_date="2024-01-01T00:00:00+09:00"),
                         label=None, label_source="recommended_recent")
         # 推荐流来源要'在报告里展示过'才进入老化（抓来没展示过的不该被判负）
-        db.record_impressions(conn, [40006])
-        conn.execute("UPDATE impressions SET first_seen="
+        db.record_click(conn, 40006)
+        conn.execute("UPDATE impressions SET clicked_at="
                      "'2024-01-01T00:00:00' WHERE novel_id="
                      "40006")
         db.upsert_novel(conn, fake_novel(40007, ["校园"], 202, create_date=now_iso),
@@ -216,7 +216,7 @@ def main():
         assert db.classify_feed_item(nodate, 7, "recommended") ==             (0, "recommended_unbookmarked")
         db.upsert_novel(conn, nodate, label=None, label_source="recommended_recent")
         db.record_impressions(conn, [46001])   # 先展示过才会进入老化
-        conn.execute("UPDATE impressions SET first_seen="
+        conn.execute("UPDATE impressions SET clicked_at="
                      "'2024-01-01T00:00:00' WHERE novel_id="
                      "46001")
         db.age_unlabeled(conn, {"recommended_recent": 7})
@@ -801,15 +801,15 @@ def main():
         print(f"{PASS_MARK} 推荐补充：已曝光未处理的推荐作品继续进报告，"
               "已处理/已屏蔽/本次已展示的不重复补")
 
-        # 展示过才老化：推荐流来源只有真的进过报告才转负，没展示的留在池里
+        # 点击才算曝光：推荐流来源只有点开读过才转负，没点击的留在池里
         db.upsert_novel(conn, fake_novel(39011, ["奇幻"], 101,
                                          create_date="2024-01-01T00:00:00+09:00"),
                         label=None, label_source="recommended_recent")   # 未展示
         db.upsert_novel(conn, fake_novel(39013, ["奇幻"], 101,
                                          create_date="2024-01-01T00:00:00+09:00"),
                         label=None, label_source="recommended_recent")   # 展示过
-        db.record_impressions(conn, [39013])
-        conn.execute("UPDATE impressions SET first_seen="
+        db.record_click(conn, 39013)                  # 点开读过
+        conn.execute("UPDATE impressions SET clicked_at="
                      "'2024-01-01T00:00:00' WHERE novel_id="
                      "39013")
         conn.commit()
@@ -826,7 +826,7 @@ def main():
         # 轮换：没展示过的排在展示过的前面（否则高分老作品永远占位）
         db.upsert_novel(conn, fake_novel(39012, ["奇幻"], 101, create_date=now_iso),
                         label=None, label_source="recommended_recent")   # 展示过、未过窗
-        db.record_impressions(conn, [39012])
+        db.record_shown(conn, [39012])
         db.record_score(conn, 39011, 0.1, [])         # 未展示的故意给低分
         db.record_score(conn, 39012, 0.9, [])
         order = [i["novel_id"] for i in
@@ -837,8 +837,8 @@ def main():
         conn.execute("DELETE FROM impressions WHERE novel_id IN (39011, 39012, 39013)")
         conn.execute("DELETE FROM novels WHERE novel_id IN (39011, 39012, 39013)")
         conn.commit()
-        print(f"{PASS_MARK} 推荐展示即曝光：只有进过报告的作品才老化，没展示过的"
-              "留在池里并优先下一轮展示")
+        print(f"{PASS_MARK} 点击才算曝光：只有点开链接读过的作品才老化，"
+              "没点击的留在池里并优先下一轮展示")
         conn.execute("DELETE FROM scores WHERE novel_id IN (37007, 37008, 37009)")
         conn.execute("DELETE FROM novels WHERE novel_id IN (37007, 37008, 37009)")
         conn.commit()
@@ -1478,7 +1478,7 @@ def main():
         lc2 = db.connect(legacy)
         cols = {row["name"] for row in lc2.execute("PRAGMA table_info(novels)")}
         assert "run_id" in cols, f"迁移未补 run_id: {cols}"
-        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 4, "user_version 未升到 4"
+        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 5, "user_version 未升到 5"
         lc2.close()
         print(f"{PASS_MARK} run_id：首次写入/更新不改写/recommend 链路带批次；旧库自动迁移到 v3")
 
