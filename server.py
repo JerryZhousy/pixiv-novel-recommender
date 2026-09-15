@@ -247,6 +247,27 @@ def _open_file(path):
         return False
 
 
+class _FeedbackServer(ThreadingHTTPServer):
+    """反馈服务器：把"客户端已经走了"当作正常情况，不打印 traceback。
+
+    手机锁屏、切 Wi-Fi、翻页或关掉页面时，浏览器是直接发 RST 断开而不是优雅关闭；
+    服务器线程此时正阻塞在 keep-alive 的 readline 上，就会抛 ConnectionResetError
+    （Windows 10054）。http.server 的 handle_one_request 只吞 TimeoutError，异常会一路
+    冒到 socketserver.handle_error，打印整段 traceback，看着像服务器崩了，其实只是一次
+    正常断连——尤其手机端反复开合页面时刷屏。
+    """
+
+    # 都表示"对端已经不在了"：响应写不出去、重试也没有意义，静默收尾即可
+    _CLIENT_GONE = (ConnectionResetError, ConnectionAbortedError,
+                    BrokenPipeError, TimeoutError)
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], self._CLIENT_GONE):
+            return
+        # 其余异常照旧打印 traceback：真实 bug 不能被一起吞掉
+        super().handle_error(request, client_address)
+
+
 def make_server(port=None, db_path=None, report_path=None):
     cfg = settings.load_config()
     ocfg = cfg["output"]
@@ -465,7 +486,7 @@ def make_server(port=None, db_path=None, report_path=None):
         def log_message(self, *args):  # 静默访问日志
             pass
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _FeedbackServer((host, port), Handler)
 
 
 def start_server(port=None, db_path=None, report_path=None):

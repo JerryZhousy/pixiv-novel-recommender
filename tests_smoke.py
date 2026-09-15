@@ -575,9 +575,53 @@ def main():
             assert resp_h.version == 11, f"响应应为 HTTP/1.1: {resp_h.version}"
             assert resp_h.getheader("Content-Length") == str(len(body_h)), \
                 "响应缺少正确的 Content-Length"
+
+            # 客户端中途断连（手机锁屏/切网/关页面）是正常现象，不能打印 traceback：
+            # 否则手机端每关一次页面就刷一整段异常，看着像服务器崩了
+            import contextlib
+            import io
+            import socket as _socket
+            import struct
+            import time
+            buf_err = io.StringIO()
+            try:
+                raise ConnectionResetError(10054, "An existing connection was "
+                                                  "forcibly closed by the remote host")
+            except ConnectionResetError:
+                with contextlib.redirect_stderr(buf_err):
+                    httpd.handle_error(None, ("192.168.178.49", 38740))
+            assert buf_err.getvalue() == "", \
+                f"客户端断连不应打印 traceback: {buf_err.getvalue()[:200]!r}"
+            # 真实 socket 验证：半截请求后 RST 断开，服务器线程不该往 stderr 吐异常
+            buf_sock = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(buf_sock):
+                    s = _socket.create_connection(("127.0.0.1", port), timeout=2)
+                    s.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n")
+                    # SO_LINGER=0：close 直接发 RST（模拟浏览器/手机被强杀），
+                    # 而不是优雅的 FIN（优雅关闭 readline 只会返回空行）
+                    s.setsockopt(_socket.SOL_SOCKET, _socket.SO_LINGER,
+                                 struct.pack("ii", 1, 0))
+                    s.close()
+                    # readline 抛 ConnectionResetError 需要一点时间；等不到也不误判
+                    time.sleep(0.5)
+            except OSError:
+                pass
+            assert "ConnectionResetError" not in buf_sock.getvalue(), \
+                f"RST 断连不应打印 traceback: {buf_sock.getvalue()[:200]!r}"
+            # 但真实异常仍要照旧打印，别把 bug 一起吞掉
+            buf_bug = io.StringIO()
+            try:
+                raise RuntimeError("服务器真崩了 (smoke)")
+            except RuntimeError:
+                with contextlib.redirect_stderr(buf_bug):
+                    httpd.handle_error(None, ("192.168.178.49", 38740))
+            assert "RuntimeError" in buf_bug.getvalue(), \
+                "非断连异常仍应打印 traceback（否则会掩盖真实 bug）"
         finally:
             httpd.shutdown()
         print(f"{PASS_MARK} 反馈服务器：密码登录 / 会话 Cookie / 插件密码上报 / 标签屏蔽 / 异常转 500 / 电脑版+手机版报告页全部可用")
+        print(f"{PASS_MARK} 反馈服务器：客户端断连（手机锁屏/切网/关页面）静默处理，不刷 traceback，真实异常照旧打印")
 
         # ---- 3.46 订阅标签：增量抓取 + 独立区块推荐 ----
         import subscribe
