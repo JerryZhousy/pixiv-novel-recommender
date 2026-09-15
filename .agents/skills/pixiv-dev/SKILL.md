@@ -19,7 +19,7 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 |---|---|---|
 | `core/settings.py` | 配置默认值 + 路径 | 新配置键必须加进 `DEFAULTS`（用户 yaml 缺键时靠它补齐） |
 | `core/db.py` | SQLite + **全部标签语义** | upsert/反馈/权重/老化的粘性规则都在这，改动要过测试 |
-| `core/features.py` | 特征管道、斜杠标签拆分、两塔 scorer | 评分特征已**移除发布距今**（防时间混淆），不要加回来 |
+| `core/features.py` | 特征管道、拼串标签拆分（/ 与 #）、两塔 scorer | 评分特征已**移除发布距今**（防时间混淆），不要加回来 |
 | `core/langfilter.py` | 中文语言过滤（平假名占比判定） | 只用于抓取通道，**收藏永不过滤** |
 | `core/pixiv_client.py` | App API 封装、限速、分页迭代器 | 三个通道的翻页方式不同（next_url/游标/停滞兜底） |
 | `core/web_client.py` | 网页 ajax（PHPSESSID 阅读历史） | 解析尽量宽容，历史格式未公开 |
@@ -48,8 +48,9 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 6. **订阅行永不训练**：label 保持 NULL、source=`subscription`，不进老化转正。
 7. **run_id 只在首次 INSERT 写入**（记录首次入库批次，更新不改写）。
 8. **`create_date` 缺失视为已过窗**（否则作品永久滞留 NULL）。
-9. **斜杠拼标签拆分**（`features.split_tag`）在入库时自动做，含空格的系列名
-   （如 `Fate/Grand Order`）不拆；老库靠 `PRAGMA user_version` 迁移。
+9. **拼串标签拆分**（`features.split_tag`）在入库时自动做：`#` 无条件拆，
+   `/` 在任一片段含空格时视为系列名不拆（如 `Fate/Grand Order`）；
+   老库靠 `PRAGMA user_version` 迁移（规则变化要追加新版本号重跑 `_normalize_stored_tags`）。
 10. **凭据红线**：`config.yaml` 含凭据不得提交/打印；refresh_token、PHPSESSID、
     打分登录密码（`output.password` / `data/password`）的值不能出现在代码、日志或
     对话里（服务器启动横幅向本机用户打印密码属于正常 UX，但不要把它抄进对话/文件）。

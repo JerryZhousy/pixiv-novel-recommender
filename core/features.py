@@ -79,19 +79,32 @@ def author_token(user_id, top_authors):
 
 
 def split_tag(tag):
-    """拆分 Pixiv 常见的"斜杠拼标签"：催眠/洗脑/改造 → 催眠、洗脑、改造。
+    """拆分 Pixiv 常见的"拼串标签"：催眠/洗脑/改造、熟女#人妻#巨乳 → 各自独立。
 
-    这些拼串标签实际是多个独立偏好挤在一个标签里，拆开后模型才能跨作品
-    共享信号，屏蔽/加权匹配也更精准。含空格的片段视为系列名（如
-    Fate/Grand Order）整体保留，不拆。
+    作者常把多个独立偏好挤在一个标签里，拆开后模型才能跨作品共享信号，
+    屏蔽/加权匹配也更精准。`#`（含全角 ＃）无条件拆——Pixiv 标签不会含 #，
+    作者用它把多个标签塞进一个；`/`（含全角 ／）拆分时若任一片段含空格，
+    则视为系列名（如 Fate/Grand Order）整体保留，不拆。
     """
     t = (tag or "").strip()
     if not t:
         return []
-    parts = [p.strip() for p in t.replace("／", "/").split("/")]
-    if len(parts) > 1 and any(" " in p for p in parts):
-        return [t]
-    return [p for p in parts if p]
+    out = []
+    for chunk in t.replace("＃", "#").split("#"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        parts = [p.strip() for p in chunk.replace("／", "/").split("/")]
+        if len(parts) > 1 and any(" " in p for p in parts):
+            out.append(chunk)
+        else:
+            out.extend(p for p in parts if p)
+    # 同一标签内去重保序（如 a#a）
+    seen = []
+    for p in out:
+        if p not in seen:
+            seen.append(p)
+    return seen
 
 
 def record_to_feature_row(rec, top_authors, series_likes=None):

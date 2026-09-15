@@ -73,6 +73,11 @@ def connect(db_path=None):
         _ensure_run_id_column(conn)
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
+    if version < 3:
+        # 拆分规则扩展到 # 拼串标签（熟女#人妻#…）：对老库重跑一次归一化
+        _normalize_stored_tags(conn)
+        conn.execute("PRAGMA user_version = 3")
+        conn.commit()
     return conn
 
 
@@ -93,7 +98,7 @@ def _expand_tags(tags):
 
 
 def _normalize_stored_tags(conn):
-    """迁移：把库内已存的斜杠拼标签拆开（幂等，无变化时不写库）。"""
+    """迁移：把库内已存的拼串标签拆开（`/` 与 `#`，幂等，无变化时不写库）。"""
     rows = conn.execute("SELECT novel_id, tags FROM novels").fetchall()
     changed = 0
     for r in rows:
@@ -126,7 +131,7 @@ def new_run_id():
 
 
 def parse_novel(n):
-    """App API 的 novel 对象 → 数据库行 dict（不含 label）。标签做斜杠拆分。"""
+    """App API 的 novel 对象 → 数据库行 dict（不含 label）。标签做拼串拆分（/ 与 #）。"""
     raw_tags = [t.get("name", "").strip() for t in (n.get("tags") or []) if t.get("name")]
     tags = _expand_tags(raw_tags)
     series = n.get("series") or {}

@@ -140,19 +140,32 @@ def main():
         assert res["label"] == 1, f"👍 应能覆盖 👎: {res}"
         print(f"{PASS_MARK} 标签粘性：弱负不越窗、👎 不被降级、👍 最高优先")
 
-        # ---- 斜杠拼标签拆分（入库 + 库内迁移）----
+        # ---- 拼串标签拆分（/ 与 #，入库 + 库内迁移）----
+        from core import features as _ft
         rec = db.parse_novel(fake_novel(45001, ["催眠/洗脑/改造", "R-18", "Fate/Grand Order"], 101))
         tags_n = json.loads(rec["tags"])
         assert tags_n == ["催眠", "洗脑", "改造", "R-18", "Fate/Grand Order"], f"拆分错误: {tags_n}"
         assert rec["r18"] == 1
+        # # 拼串（作者把多个标签塞进一个）无条件拆；全角 ＃ 同样处理
+        assert _ft.split_tag("熟女#人妻#人母#少妇#巨乳#巨臀#爆乳肥臀#丰满肉体") == \
+            ["熟女", "人妻", "人母", "少妇", "巨乳", "巨臀", "爆乳肥臀", "丰满肉体"]
+        assert _ft.split_tag("催眠/洗脑#改造") == ["催眠", "洗脑", "改造"]
+        assert _ft.split_tag("a#a") == ["a"], "同标签内应去重"
+        assert _ft.split_tag("＃全角＃标签") == ["全角", "标签"]
+        assert _ft.split_tag("Fate/Grand Order") == ["Fate/Grand Order"], "含空格系列名不拆"
         conn.execute("INSERT INTO novels(novel_id, title, tags, label, label_source, first_seen) "
                      "VALUES(45002, '', '[\"催眠/洗脑/改造\"]', NULL, 'impression', '2024-01-01')")
+        conn.execute("INSERT INTO novels(novel_id, title, tags, label, label_source, first_seen) "
+                     "VALUES(45003, '', '[\"熟女#人妻#巨乳\"]', NULL, 'impression', '2024-01-01')")
         conn.commit()
         db._normalize_stored_tags(conn)
         tags_m = json.loads(
             conn.execute("SELECT tags FROM novels WHERE novel_id=45002").fetchone()["tags"])
         assert tags_m == ["催眠", "洗脑", "改造"], f"库内迁移失败: {tags_m}"
-        print(f"{PASS_MARK} 斜杠拼标签：入库自动拆分 + 库内自动迁移（系列名不拆）")
+        tags_h = json.loads(
+            conn.execute("SELECT tags FROM novels WHERE novel_id=45003").fetchone()["tags"])
+        assert tags_h == ["熟女", "人妻", "巨乳"], f"# 库内迁移失败: {tags_h}"
+        print(f"{PASS_MARK} 拼串标签（/ 与 #）：入库自动拆分 + 库内自动迁移（系列名不拆）")
 
         from core import features as _ft
         rows_t = [
@@ -1135,9 +1148,9 @@ def main():
         lc2 = db.connect(legacy)
         cols = {row["name"] for row in lc2.execute("PRAGMA table_info(novels)")}
         assert "run_id" in cols, f"迁移未补 run_id: {cols}"
-        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 2, "user_version 未升到 2"
+        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 3, "user_version 未升到 3"
         lc2.close()
-        print(f"{PASS_MARK} run_id：首次写入/更新不改写/recommend 链路带批次；旧库自动迁移到 v2")
+        print(f"{PASS_MARK} run_id：首次写入/更新不改写/recommend 链路带批次；旧库自动迁移到 v3")
 
         # ---- 4. 去重：同一批 feed 再跑一次应零新增 ----
         stats2 = recommend.main(cfg, db_path=db_path, model_path=model_path,
