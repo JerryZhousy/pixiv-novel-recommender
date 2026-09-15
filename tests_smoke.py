@@ -666,6 +666,10 @@ def main():
         capped = subscribe.score_and_render_items(conn, model_t, ["R-18"], {},
                                                   max_items=1)
         assert len(capped) == 1, f"max_items=1 未截断: {[i['novel_id'] for i in capped]}"
+        # 只有进入报告的作品才算已曝光：被截断的不能记分，否则下次再也看不到
+        scored = {r["novel_id"] for r in conn.execute(
+            "SELECT novel_id FROM scores WHERE novel_id IN (37005, 37006)")}
+        assert scored == {capped[0]["novel_id"]},             f"只有展示的作品应记分（截断的留待下次）: 展示={capped[0]['novel_id']} 记分={scored}"
         # 清理：临时候选及其评分记录只服务于本断言，避免影响后续段
         conn.execute("DELETE FROM scores WHERE novel_id IN (37005, 37006)")
         conn.execute("DELETE FROM novels WHERE novel_id IN (37005, 37006)")

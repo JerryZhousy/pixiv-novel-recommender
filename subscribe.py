@@ -190,20 +190,26 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None)
         matched_boost = [t for t in tag_set if t in boost_map]
         if matched_boost:
             score = apply_boost(score, boost_map, matched_boost)
-        db.record_score(conn, rec["novel_id"], score, matched)
         if matched or rec.get("label") is not None:
-            continue  # 屏蔽的不展示；已给过反馈（👍/😐/👎/🚫）的不再推荐
+            # 屏蔽 / 已反馈：记分表示"已处理"，不再参与后续候选（它们不进报告）
+            db.record_score(conn, rec["novel_id"], score, matched)
+            continue
         item = to_item(rec, score, matched)
         item["boost_tags"] = matched_boost
         item["boosted"] = bool(matched_boost)
         items.append(item)
-    conn.commit()
 
     items.sort(key=lambda i: -i["score"])
     if max_items and len(items) > int(max_items):
         print(f"[订阅] 候选 {len(items)} 部，只展示分数最高的 {int(max_items)} 部"
               f"（subscribe.max_items 可调）")
         items = items[:int(max_items)]
+    # 只有真正进入报告的作品才记分（= 已曝光）：被 max_items 截掉的这次不记分，
+    # 否则它们会被永久"消费"掉、用户再也看不到（历史上一批订阅作品就是这样消失的）
+    for it in items:
+        db.record_score(conn, it["novel_id"], it["score"], it["blocked_by"])
+    conn.commit()
+
     pool_scores = [i["score"] for i in items]
     for it in items:
         it["tier"] = tier_for(it["score"], pool_scores)
