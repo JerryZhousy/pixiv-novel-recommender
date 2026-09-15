@@ -136,7 +136,7 @@
       <div class="toprow">
         <div class="rank">{{ it.rank }}</div>
         <div class="title">
-          <a href="{{ it.url }}" target="_blank" rel="noopener">{{ it.title }}</a>
+          <a href="{{ it.url }}" target="_blank" rel="noopener" data-id="{{ it.novel_id }}" onclick="return openRead(this)">{{ it.title }}</a>
           {% if it.is_series %}<span class="badge series">系列</span>{% endif %}
           {% if it.r18 %}<span class="badge r18b">R-18</span>{% endif %}
           {% if it.boosted %}<span class="badge boost">★ {{ it.boost_tags|join('、') }}</span>{% endif %}
@@ -180,7 +180,7 @@
     <input type="checkbox" class="selbox" data-id="{{ it.novel_id }}">
     <div class="toprow">
       <div class="title">
-        <a href="{{ it.url }}" target="_blank" rel="noopener">{{ it.title }}</a>
+        <a href="{{ it.url }}" target="_blank" rel="noopener" data-id="{{ it.novel_id }}" onclick="return openRead(this)">{{ it.title }}</a>
         {% if it.is_series %}<span class="badge series">系列</span>{% endif %}
         {% if it.r18 %}<span class="badge r18b">R-18</span>{% endif %}
         {% if it.boosted %}<span class="badge boost">★ {{ it.boost_tags|join('、') }}</span>{% endif %}

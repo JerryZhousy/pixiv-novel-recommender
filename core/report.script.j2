@@ -61,6 +61,29 @@ function kindLabel(kind) {
   return kind === 'like' ? '喜欢' : (kind === 'mid' ? '一般'
     : (kind === 'dislike' ? '不喜欢' : '不感兴趣'));
 }
+function reportRead(a) {
+  // 点开作品链接 = "去 pixiv 读了"，比插件曝光更强的信号（老化后转已读未收藏）。
+  // 用 sendBeacon 异步上报，不阻塞跳转；静态文件打开时静默失败。
+  try {
+    var id = parseInt(a.dataset.id, 10);
+    if (!id) { return; }
+    var payload = JSON.stringify({ novel_id: id });
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon('/api/click',
+        new Blob([payload], { type: 'application/json' }));
+    } else {
+      fetch('/api/click', { method: 'POST', keepalive: true,
+        headers: { 'Content-Type': 'application/json' }, body: payload });
+    }
+  } catch (e) {}
+}
+function openRead(a) {
+  // 作品链接在新窗口打开；打开成功则阻止默认导航（避免又开一个新标签）
+  reportRead(a);
+  var w = null;
+  try { w = window.open(a.href, '_blank', 'noopener'); } catch (e) {}
+  return w ? false : true;   // 被弹窗拦截时回退到 <a target="_blank"> 的默认行为
+}
 function postJSON(url, body) {
   return fetch(url, {
     method: 'POST',

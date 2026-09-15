@@ -62,6 +62,7 @@ DEFAULTS = {
             "follow_unbookmarked": 1.0,
             "new_unbookmarked": 1.0,
             "read_unbookmarked": 0.7,
+            "clicked_unbookmarked": 0.7,
             "title_skipped": 0.3,
             "explicit_dislike": 1.5,
             "not_interested": 0.8,

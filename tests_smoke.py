@@ -256,6 +256,7 @@ def main():
         assert "命中标签：R-18" in report, "屏蔽明细未列出命中标签"
         assert "稍后再看" in main_part and "sendLater" in report, \
             "报告缺少「稍后再看」按钮或其处理函数"
+        assert 'onclick="return openRead(this)"' in main_part and "reportRead" in report, "作品链接缺少点击上报/新窗口打开（openRead）"
         print(f"{PASS_MARK} 打分+屏蔽+报告：新 {stats['new']} / 屏蔽 {stats['blocked']} / 展示 {stats['shown']}")
 
         # 手机版报告：与电脑版同一份数据的触屏布局（server.py /m 路由与启动二维码指向它）
@@ -377,6 +378,33 @@ def main():
         assert row_skel["label"] is None, "空特征骨架行不应被转换"
         print(f"{PASS_MARK} 标题跳过：曝光过窗→弱负样本（空元数据行不转换）")
 
+        # 报告点击 = 更强的已读信号：点开链接读过的转 clicked_unbookmarked
+        # （替代不可用的网页版阅读历史通道），只曝光未点击的仍是 title_skipped
+        db.upsert_novel(conn, fake_novel(36002, ["奇幻"], 101), label=None,
+                        label_source="recommended_recent")
+        db.record_click(conn, 36002)
+        conn.execute("UPDATE impressions SET first_seen='2024-01-01T00:00:00' "
+                     "WHERE novel_id=36002")
+        conn.commit()
+        assert conn.execute("SELECT clicked FROM impressions WHERE novel_id=36002") \
+            .fetchone()["clicked"] == 1, "点击未写入 impressions.clicked"
+        db.age_impressions(conn, 3)
+        row_click = conn.execute(
+            "SELECT label, label_source FROM novels WHERE novel_id=36002").fetchone()
+        assert row_click["label"] == 0 \
+            and row_click["label_source"] == "clicked_unbookmarked", \
+            f"点开读过的应转 clicked_unbookmarked: {dict(row_click)}"
+        row_only = conn.execute(
+            "SELECT label_source FROM novels WHERE novel_id=34001").fetchone()
+        assert row_only["label_source"] == "title_skipped", \
+            f"只曝光未点击的应保持 title_skipped: {dict(row_only)}"
+        w_click = db.sample_weights(
+            [{"label": 0, "label_source": "clicked_unbookmarked"}],
+            cfg["train"]["negative_weights"])
+        assert w_click == [0.7], f"clicked_unbookmarked 权重应为 0.7: {w_click}"
+        print(f"{PASS_MARK} 报告点击：点开链接读过→clicked_unbookmarked（权重 0.7，"
+              "强于仅曝光的 title_skipped），不依赖 Premium 阅读历史")
+
         import http.client
         import server as srv
         import threading
@@ -423,6 +451,11 @@ def main():
             _post("/api/impression", {"ids": [35001], "password": password})
             assert conn.execute("SELECT 1 FROM impressions WHERE novel_id=35001").fetchone(), \
                 "插件曝光未入库"
+            # 报告页点开链接 → 已读信号（clicked=1，老化后转 clicked_unbookmarked）
+            _post("/api/click", {"novel_id": 35002, "password": password})
+            row_clk = conn.execute(
+                "SELECT clicked FROM impressions WHERE novel_id=35002").fetchone()
+            assert row_clk and row_clk["clicked"] == 1, "报告点击未入库"
 
             # 浏览器登录：表单 POST 密码 → 303 跳转 + 下发 HttpOnly 会话 Cookie
             c = http.client.HTTPConnection("127.0.0.1", port)
@@ -1370,7 +1403,7 @@ def main():
         lc2 = db.connect(legacy)
         cols = {row["name"] for row in lc2.execute("PRAGMA table_info(novels)")}
         assert "run_id" in cols, f"迁移未补 run_id: {cols}"
-        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 3, "user_version 未升到 3"
+        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 4, "user_version 未升到 4"
         lc2.close()
         print(f"{PASS_MARK} run_id：首次写入/更新不改写/recommend 链路带批次；旧库自动迁移到 v3")
 

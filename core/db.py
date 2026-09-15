@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS impressions (
     novel_id   INTEGER PRIMARY KEY,
     first_seen TEXT,
     last_seen  TEXT,
-    times      INTEGER DEFAULT 1
+    times      INTEGER DEFAULT 1,
+    clicked    INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS tag_crawls (
     tag        TEXT PRIMARY KEY,
@@ -78,6 +79,10 @@ def connect(db_path=None):
         _normalize_stored_tags(conn)
         conn.execute("PRAGMA user_version = 3")
         conn.commit()
+    if version < 4:
+        _ensure_clicked_column(conn)
+        conn.execute("PRAGMA user_version = 4")
+        conn.commit()
     return conn
 
 
@@ -86,6 +91,13 @@ def _ensure_run_id_column(conn):
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(novels)")}
     if "run_id" not in cols:
         conn.execute("ALTER TABLE novels ADD COLUMN run_id TEXT")
+
+
+def _ensure_clicked_column(conn):
+    """迁移 v4：为老库补 impressions.clicked（报告页点击=读过的更强信号）。幂等。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(impressions)")}
+    if "clicked" not in cols:
+        conn.execute("ALTER TABLE impressions ADD COLUMN clicked INTEGER DEFAULT 0")
 
 
 def _expand_tags(tags):
@@ -466,14 +478,18 @@ def record_impressions(conn, novel_ids):
 
 
 def age_impressions(conn, aging_days):
-    """曝光超过 N 天且仍无标签的作品 → 弱负样本（title_skipped）。
+    """曝光超过 N 天且仍无标签的作品 → 负样本。
 
-    与 upsert 的窗口保护不同：曝光（impression）是"用户在页面上真的看到过"的
-    直接观察，所以允许它越过 feed 窗口；但权重最低（0.3）反映其弱强度。
-    只转换已有元数据（tags 非空）的作品：空特征行学不到东西，只会稀释其他信号。
+    两种强度分开记：从报告里**点开链接去读过**的（impressions.clicked）转
+    `clicked_unbookmarked`（同"已读未收藏"，权重 0.7）；只是看到标题的转
+    `title_skipped`（权重 0.3）。这是网页版阅读历史之外的第二条"读过"通道——
+    不依赖 Premium，只要报告是通过本地服务器打开的。
+    与 upsert 的窗口保护不同：曝光/点击是"用户真的看到/点开过"的直接观察，
+    所以允许越过 feed 窗口。只转换已有元数据（tags 非空）的作品：空特征行
+    学不到东西，只会稀释其他信号。
     """
     rows = conn.execute(
-        """SELECT i.novel_id, i.first_seen FROM impressions i
+        """SELECT i.novel_id, i.first_seen, i.clicked FROM impressions i
            JOIN novels n ON n.novel_id = i.novel_id
            WHERE n.label IS NULL AND n.tags != '[]'"""
     ).fetchall()
@@ -481,13 +497,35 @@ def age_impressions(conn, aging_days):
     for r in rows:
         age_days = (datetime.now() - datetime.fromisoformat(r["first_seen"])).total_seconds() / 86400
         if age_days >= aging_days:
+            source = "clicked_unbookmarked" if r["clicked"] else "title_skipped"
             conn.execute(
-                "UPDATE novels SET label=0, label_source='title_skipped' WHERE novel_id=?",
-                (r["novel_id"],),
+                "UPDATE novels SET label=0, label_source=? WHERE novel_id=?",
+                (source, r["novel_id"]),
             )
             converted += 1
     conn.commit()
     return converted
+
+
+def record_click(conn, novel_id):
+    """记录"从报告点开链接去读"：比插件曝光（只看标题）更强的信号。
+
+    写进 impressions 并标记 clicked；老化时据此转成 clicked_unbookmarked
+    （读过未收藏），见 age_impressions。
+    """
+    try:
+        nid = int(novel_id)
+    except (TypeError, ValueError):
+        return
+    now = now_iso()
+    conn.execute(
+        "INSERT INTO impressions(novel_id, first_seen, last_seen, times, clicked) "
+        "VALUES(?,?,?,1,1) "
+        "ON CONFLICT(novel_id) DO UPDATE SET last_seen=excluded.last_seen, "
+        "times=times+1, clicked=1",
+        (nid, now, now),
+    )
+    conn.commit()
 
 
 def get_tag_last_crawl(conn, tag):

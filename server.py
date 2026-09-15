@@ -424,6 +424,14 @@ def make_server(port=None, db_path=None, report_path=None):
                     ids = body.get("ids") or []
                     n = db.record_impressions(conn, ids)
                     self._json({"ok": True, "recorded": n})
+                elif u.path == "/api/click":
+                    # 报告页点开作品链接（去 pixiv 读）→ 已读信号，老化后转负样本
+                    nid = int(body.get("novel_id") or 0)
+                    if not nid:
+                        self._json({"error": "需要 novel_id"}, 400)
+                        return
+                    db.record_click(conn, nid)
+                    self._json({"ok": True})
                 elif u.path == "/api/read_later":
                     nid = int(body.get("novel_id") or 0)
                     if not nid:
