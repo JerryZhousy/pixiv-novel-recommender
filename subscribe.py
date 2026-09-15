@@ -46,7 +46,8 @@ def resolve_tags(sub_cfg, auto_boost, train_tags=None, taste_tags=None):
     + 口味画像（口味塔）正向标签前 N。
 
     四个来源按此顺序合并去重（手动 > 自动调权 > train 输出 > 口味画像标签）。
-    users入り 人气徽章不是内容标签（`features.is_content_tag`），任何来源都不纳入。
+    users入り 人气徽章、続編希望 等读者愿望标签不是内容标签
+    （`features.is_content_tag`），任何来源都不纳入。
     """
     def ok(t):
         return bool(t) and features.is_content_tag(t)

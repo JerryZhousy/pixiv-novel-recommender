@@ -1129,6 +1129,34 @@ def main():
         assert all("users入り" not in t for t, *_ in cands_b),             f"人气徽章不应进高价值候选: {cands_b}"
         print(f"{PASS_MARK} users入り 徽章：不进内容标签/候选，阈值单独作为热度特征")
 
+        # ---- 続編希望 等读者愿望标签：同属"非内容标签"，另作 wish_badge 特征 ----
+        assert not features.is_content_tag("続編希望"), "続編希望 不应算内容标签"
+        assert features.is_content_tag("純愛"), "普通内容标签不应被愿望标签规则误伤"
+        rec_w = db.parse_novel(fake_novel(48101, ["続編希望", "纯爱"], 101))
+        X_w = features.build_frame([rec_w], set())
+        assert X_w["wish_badge"].iloc[0] == 1.0, \
+            f"wish_badge 未提取: {X_w['wish_badge'].iloc[0]}"
+        toks_w = X_w["tags_str"].iloc[0].split(features.TAG_SEP)
+        assert "続編希望" not in toks_w and "纯爱" in toks_w, \
+            f"続編希望 混进了内容标签: {toks_w}"
+        X_w0 = features.build_frame(
+            [db.parse_novel(fake_novel(48102, ["纯爱"], 101))], set())
+        assert X_w0["wish_badge"].iloc[0] == 0.0, "无愿望标签时 wish_badge 应为 0"
+        cands_w = train.high_value_tag_candidates(
+            [{"label": 1, "label_source": "bookmark_public",
+              "tags": json.dumps(["続編希望"])}] * 2, min_pos=1, min_total=1)
+        assert all("続編希望" not in t for t, *_ in cands_w), \
+            f"続編希望 不应进高价值候选: {cands_w}"
+        tags_w = subscribe.resolve_tags(
+            {"tags": ["続編希望", "纯爱"], "auto_from_boost": 1, "min_factor": 1.0,
+             "from_train": 1, "from_taste": 1},
+            {"続編希望": 2.0, "奇幻": 1.5}, train_tags=["続編希望", "校园"],
+            taste_tags=["続編希望", "恋爱"])
+        assert "続編希望" not in tags_w and "纯爱" in tags_w and "奇幻" in tags_w, \
+            f"続編希望 混进订阅标签（四个来源都应过滤）: {tags_w}"
+        print(f"{PASS_MARK} 続編希望：非内容标签（不进 tags_str/高价值候选/订阅源），"
+              "另作 wish_badge 特征")
+
         cfg_boost = deepcopy(cfg)
         cfg_boost["recommend"]["boost_tags"] = ["校园"]  # 负样本侧标签，效果可观察
         feed_boost = [fake_novel(31001, ["校园", "日常"], 201)]

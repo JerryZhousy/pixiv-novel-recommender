@@ -21,9 +21,15 @@ TAG_SEP = "\x1f"  # 标签之间的分隔符，正常标签不会包含它
 # 阈值单独作为 users_badge 数值特征（模型自行学习其正权重）
 USERS_BADGE_RE = re.compile(r"(\d{1,6})\s*users入り")
 
+# 读者愿望类标签（向作者喊话，不描述作品内容本身）：与徽章一样算"非内容标签"——
+# 不进 tags_str，也不进订阅源/高价值候选/负样本检索词；
+# 另作 wish_badge 标志特征（被读者催更往往是人气/质量的正向信号，让模型自行学习）
+WISH_TAGS = frozenset({"続編希望"})
+
 
 def is_content_tag(tag):
-    return not USERS_BADGE_RE.search(str(tag or ""))
+    t = str(tag or "").strip()
+    return not USERS_BADGE_RE.search(t) and t not in WISH_TAGS
 
 
 def extract_users_badge(tags):
@@ -35,12 +41,20 @@ def extract_users_badge(tags):
             best = max(best, int(m.group(1)))
     return best
 
+
+def extract_wish_badge(tags):
+    """作品是否带"続編希望"这类读者愿望标签（1/0）。"""
+    return int(any(str(t or "").strip() in WISH_TAGS for t in (tags or [])))
+
+
 FEATURE_COLUMNS = [
     "tags_str", "author_str", "caption",
     "text_length", "total_bookmarks", "total_view", "series_likes", "users_badge",
-    "is_series", "r18",
+    "is_series", "r18", "wish_badge",
 ]
 COUNT_COLS = ["text_length", "total_bookmarks", "total_view", "series_likes", "users_badge"]
+# 0/1 标志列：直接 passthrough（不做 log/标准化）
+FLAG_COLS = ["is_series", "r18", "wish_badge"]
 
 # 数值/标志列 → 画像显示名（taste_profile 逐块推导尾名时用）
 COUNT_NAME_MAP = {
@@ -50,7 +64,7 @@ COUNT_NAME_MAP = {
     "series_likes": "同系列已收藏数",
     "users_badge": "users入り徽章",
 }
-FLAG_NAME_MAP = {"is_series": "是否系列", "r18": "R-18"}
+FLAG_NAME_MAP = {"is_series": "是否系列", "r18": "R-18", "wish_badge": "続編希望"}
 
 
 def clean_caption(text):
@@ -117,7 +131,8 @@ def record_to_feature_row(rec, top_authors, series_likes=None):
     if isinstance(tags, str):
         tags = json.loads(tags)
     st = rec.get("series_title") or ""
-    content_tags = [t for t in tags if is_content_tag(t)]  # users入り 徽章不是内容标签
+    # users入り 徽章与続編希望 等读者愿望标签都不是内容标签
+    content_tags = [t for t in tags if is_content_tag(t)]
     return {
         "tags_str": TAG_SEP.join(t for t in content_tags if t),
         "author_str": author_token(rec.get("user_id"), top_authors),
@@ -126,6 +141,7 @@ def record_to_feature_row(rec, top_authors, series_likes=None):
         "total_view": float(rec.get("total_view") or 0),
         "series_likes": float((series_likes or {}).get(st, 0)),
         "users_badge": float(extract_users_badge(tags)),
+        "wish_badge": float(extract_wish_badge(tags)),
         # 不把"发布距今"作为特征：它是时间混淆的主要载体（推荐流偏新→易被标负）；
         # 老化窗口逻辑用独立的 days_since_publish()，不受影响
         "caption": clean_caption(rec.get("caption") or "") or "（无简介）",
@@ -189,7 +205,7 @@ def build_pipeline(train_cfg, numeric_only=False, taste_only=False):
         prep = ColumnTransformer([
             ("counts", Pipeline([("log", FunctionTransformer(np.log1p)),
                                  ("scale", StandardScaler())]), diag_cols),
-            ("flags", "passthrough", ["is_series", "r18"]),
+            ("flags", "passthrough", FLAG_COLS),
         ])
     else:
         transformers = [
@@ -217,7 +233,7 @@ def build_pipeline(train_cfg, numeric_only=False, taste_only=False):
             transformers += [
                 ("counts", Pipeline([("log", FunctionTransformer(np.log1p)),
                                      ("scale", StandardScaler())]), COUNT_COLS),
-                ("flags", "passthrough", ["is_series", "r18"]),
+                ("flags", "passthrough", FLAG_COLS),
             ]
         prep = ColumnTransformer(transformers)
 
