@@ -49,17 +49,21 @@ _marker_uid = None
 
 
 def _get_marker_uid():
-    """首次点击时用 refresh_token 登录一次 App API，取当前账号 user_id 并缓存。"""
+    """refresh_token 可用时取其 user_id，作为网页 userId 取不到时的兜底。
+
+    marker_add 以网页登录态的 userId 为准（必须与 PHPSESSID 同账号，否则 pixiv
+    回 400「不正确的请求。」），所以 refresh_token 缺失/失效不该阻塞「稍后再看」——
+    这里失败只返回 None，由页面 userId 接管。
+    """
     global _marker_uid
     with _marker_lock:
         if _marker_uid is None:
-            res = pixiv_client.PixivClient(settings.load_config()).login()
             try:
+                res = pixiv_client.PixivClient(settings.load_config()).login()
                 _marker_uid = int(res.user.id)
-            except Exception:
-                raise SystemExit(
-                    "[终止] 无法从 token 自动获取 user_id，请在 config.yaml 手动填写")
-        return _marker_uid
+            except (Exception, SystemExit):
+                _marker_uid = 0    # 记下"已尝试过"，避免每次点击都重登
+        return _marker_uid or None
 
 
 def _marker_novel(novel_id):

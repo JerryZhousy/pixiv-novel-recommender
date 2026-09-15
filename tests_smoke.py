@@ -792,12 +792,16 @@ def main():
                 return json.loads(self.text)
 
         class _FakeSession:
-            def __init__(self):
+            def __init__(self, home_text=None):
                 self.cookies = _FakeJar()
                 self.proxies = {}
                 self.posts = []
+                # 新版 pixiv 的登录页：token 在转义内联 JSON 里，不再有 tt cookie
+                self.home_text = home_text if home_text is not None else (
+                    '<script>x={\\"api\\":{\\"token\\":\\"tok:abc123\\"}}</script>'
+                    '<script id="__NEXT_DATA__">{"userId":"77"}</script>')
             def get(self, url, **kw):
-                return _FakeResp(200, '{"csrfToken":"tok:abc123"}')
+                return _FakeResp(200, self.home_text)
             def post(self, url, data=None, headers=None, timeout=None):
                 self.posts.append({"url": url, "data": dict(data or {}),
                                    "headers": dict(headers or {})})
@@ -815,17 +819,34 @@ def main():
             web_client.time.sleep = orig_sleep
         assert fake_sess.cookies.get("PHPSESSID") == "sessid-x", "PHPSESSID 未写入会话"
         p = fake_sess.posts[0]
-        assert p["url"] == web_client.MARKER_URL \
-            and p["data"] == {"mode": "save", "i_id": 99999, "u_id": 88, "page": 1}, \
-            f"rpc_marker.php 表单参数错误（page=1 添加）: {p}"
+        assert p["url"] == web_client.MARKER_URL, f"端点错误: {p['url']}"
+        # u_id 必须取网页登录态里的 userId（77），而不是入参 88（账号可能不同→400）
+        assert p["data"] == {"mode": "save", "i_id": 99999, "u_id": 77, "page": 1}, \
+            f"rpc_marker.php 表单参数错误（page=1 添加/u_id 取页面值）: {p}"
+        assert isinstance(p["data"], dict) and "page" in p["data"], \
+            "必须用表单体（JSON 体会被服务端静默忽略）"
         assert p["headers"].get("x-csrf-token") == "tok:abc123", \
-            f"缺少 x-csrf-token（应从登录页提取）: {p['headers']}"
-        assert p["headers"].get("x-user-id") == "88", f"缺少 x-user-id: {p['headers']}"
+            f"缺少 x-csrf-token（应从登录页内联 JSON 提取）: {p['headers']}"
+        assert p["headers"].get("x-user-id") == "77", f"x-user-id 应为页面 userId: {p['headers']}"
         assert res.get("error") is False, f"成功响应应原样返回: {res}"
+
+        # 页面取不到 userId 时用入参兜底；入参也缺 → 不发请求直接失败
+        sess_no_uid = _FakeSession(
+            home_text='<script>x={\\"api\\":{\\"token\\":\\"tok:abc123\\"}}</script>')
+        web_client.requests.Session = lambda: sess_no_uid
+        web_client.time.sleep = lambda s: None
+        try:
+            web_client.marker_add("sessid-x", 99999, user_id=88)
+            none_uid = web_client.marker_add("sessid-x", 99999)
+        finally:
+            web_client.requests.Session = orig_session
+            web_client.time.sleep = orig_sleep
+        assert sess_no_uid.posts[0]["data"]["u_id"] == 88, "无页面 userId 时应用入参兜底"
+        assert none_uid is None, "无任何 user_id 时不应发请求"
 
         class _FailSession(_FakeSession):
             def post(self, url, **kw):
-                return _FakeResp(400, '{"error":true,"message":"请重新登录"}')
+                return _FakeResp(400, '{"error":true,"message":"不正确的请求。","body":[]}')
 
         fs2 = _FailSession()
         web_client.requests.Session = lambda: fs2
@@ -835,7 +856,22 @@ def main():
         finally:
             web_client.requests.Session = orig_session
             web_client.time.sleep = orig_sleep
-        assert res2 is None, "pixiv 报错/登录失效时应返回 None"
+        assert res2 is None, "pixiv 报错（如 u_id 不匹配）时应返回 None"
+
+        # JSON 体的空 200 是假成功：无 page 字段必须判定为失败
+        class _EmptySession(_FakeSession):
+            def post(self, url, **kw):
+                return _FakeResp(200, '')
+
+        fs3 = _EmptySession()
+        web_client.requests.Session = lambda: fs3
+        web_client.time.sleep = lambda s: None
+        try:
+            res3 = web_client.marker_add("sessid-x", 99999, user_id=88)
+        finally:
+            web_client.requests.Session = orig_session
+            web_client.time.sleep = orig_sleep
+        assert res3 is None, "空 200 响应（JSON 体假成功）应判为失败"
         print(f"{PASS_MARK} 稍后再看：marker_add 走 POST /novel/rpc_marker.php"
               "（page=1 添加 / 0 删除，x-csrf-token 自动提取）")
 

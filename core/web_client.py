@@ -123,16 +123,31 @@ def fetch_read_history(phpsessid, proxy="", url_template=None, max_pages=5,
 
 
 def _fetch_csrf_token(session, headers):
-    """登录态访问首页取 csrf token：优先 tt cookie，兜底从页面内联 JSON 提取。
+    """登录态访问首页，取 csrf token 与登录用户 id（token 在页面内联 JSON 里）。
 
-    官方前端每次写请求都带 x-csrf-token，值与登录后服务器下发的 tt cookie 同值。
+    取法由实测确定：新版 pixiv 不再下发 tt cookie、页面也没有 csrfToken 字样，
+    token 位于 Next.js 内联状态的转义 JSON 中：
+      \"api\":{\"token\":\"<32位hex>\",...}
+    u_id 必须与 PHPSESSID 是同一账号（传错会得到 400「不正确的请求。」），
+    因此同样从该页面取，而不是依赖 App API 的 refresh_token 账号。
+    返回 (token, user_id, response)；未登录/结构变化时相应字段为空。
     """
     home = session.get("https://www.pixiv.net/", headers=headers, timeout=30)
-    token = session.cookies.get("tt") or ""
+    token = ""
+    for pat in (r'\\"api\\":\s*\{\\"token\\":\\"([0-9a-zA-Z:_-]{10,})',    # 内联转义
+                r'"api"\s*:\s*\{\s*"token"\s*:\s*"([0-9a-zA-Z:_-]{10,})',   # 未转义兜底
+                r'csrfToken["\']?\s*[:=]\s*["\']([0-9a-zA-Z:_-]{10,})'):    # 旧版兜底
+        m = re.search(pat, home.text)
+        if m:
+            token = m.group(1)
+            break
     if not token:
-        m = re.search(r'csrfToken["\']?\s*[:=]\s*["\']([0-9a-zA-Z:_-]{10,})', home.text)
-        token = m.group(1) if m else ""
-    return token, home
+        token = session.cookies.get("tt") or ""   # 更早期版本的 tt cookie
+    uid = 0
+    m = re.search(r'"userId"\s*:\s*"(\d+)"', home.text)
+    if m:
+        uid = int(m.group(1))
+    return token, uid, home
 
 
 def marker_add(phpsessid, novel_id, user_id=None, proxy="", page=1, verbose=True):
@@ -143,6 +158,10 @@ def marker_add(phpsessid, novel_id, user_id=None, proxy="", page=1, verbose=True
     拼写，小说也用 i_id），头带 x-csrf-token 与 x-user-id。
     page 语义按官方约定：0 = 删除书签，>=1 = 添加书签，故本函数默认 1；
     要撤销标记传 page=0。
+
+    必须用表单体（JSON 体会被服务端静默忽略并返回空的 200，是假成功）；
+    u_id 以网页登录态页面上的 userId 为准（与 PHPSESSID 同账号），
+    user_id 入参只在页面取不到时兜底——传错账号会得到 400「不正确的请求。」。
     """
     s = requests.Session()
     s.cookies.set("PHPSESSID", phpsessid, domain=".pixiv.net")
@@ -151,7 +170,7 @@ def marker_add(phpsessid, novel_id, user_id=None, proxy="", page=1, verbose=True
     headers = dict(BASE_HEADERS)
     headers["Referer"] = "https://www.pixiv.net/novel/show.php?id=%d" % int(novel_id)
     try:
-        token, home = _fetch_csrf_token(s, headers)
+        token, page_uid, home = _fetch_csrf_token(s, headers)
     except Exception as e:
         if verbose:
             print(f"[稍后再看] 请求失败：{e}（检查 proxy 与 phpsessid）")
@@ -161,11 +180,16 @@ def marker_add(phpsessid, novel_id, user_id=None, proxy="", page=1, verbose=True
             print("[稍后再看] 无法获取 csrf token（phpsessid 可能失效，"
                   "按 README 重新抓取 web.phpsessid）")
         return None
-    body = {"mode": "save", "i_id": int(novel_id), "page": int(page)}
-    if user_id:
-        body["u_id"] = int(user_id)
-        headers["x-user-id"] = str(int(user_id))
+    uid = page_uid or int(user_id or 0)
+    if not uid:
+        if verbose:
+            print("[稍后再看] 未能确定 user_id（网页登录态页面无 userId，"
+                  "且未传 user_id）")
+        return None
+    body = {"mode": "save", "i_id": int(novel_id), "u_id": int(uid),
+            "page": int(page)}
     headers["x-csrf-token"] = token
+    headers["x-user-id"] = str(int(uid))
     try:
         resp = s.post(MARKER_URL, data=body, headers=headers, timeout=30)
     except Exception as e:
@@ -181,11 +205,16 @@ def marker_add(phpsessid, novel_id, user_id=None, proxy="", page=1, verbose=True
         data = resp.json()
     except ValueError:
         if verbose:
-            print("[稍后再看] 响应不是 JSON（可能被重定向到登录页）")
+            print("[稍后再看] 响应不是 JSON（登录态可能失效，"
+                  "按 README 重新抓取 web.phpsessid）")
         return None
     if data.get("error"):
         if verbose:
             print(f"[稍后再看] pixiv 报错：{data.get('message')}")
+        return None
+    if "page" not in data:
+        if verbose:
+            print(f"[稍后再看] 响应缺少 page 字段（未生效）：{data}")
         return None
     time.sleep(random.uniform(1.0, 2.0))  # 限速底线，与采集通道一致
     return data

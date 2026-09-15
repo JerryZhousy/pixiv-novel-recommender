@@ -41,7 +41,6 @@ def normalize_boost(rec_cfg):
 
 def apply_boost(prob, boost_map, matched):
     """命中高价值标签时按赔率（odds）乘数提升分数。
-
     在赔率空间做乘法是保持概率语义的合规方式：p=0.5、倍率 3 → p'=0.75。
     命中多个标签时倍率连乘；结果永不低于原分数（概率已饱和时不降分）。
     """
