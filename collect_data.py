@@ -146,11 +146,16 @@ def main(cfg=None, db_path=None):
 
     # ---- 负样本①：推荐流未收藏（老化窗口内的先只记元数据）----
     feed_aging = float(ccfg.get("feed_aging_days", 7))
-    target_neg = int(pos_total * float(ccfg["negative_ratio"]))
-    neg_existing = db.counts(conn)["neg"]
+    # 目标按**库中正样本总数**（收藏规模）算，而不是本次增量拉到的条数：书签按
+    # 收藏时间倒序，命中已入库就会提前结束（常常只有个位数），用它算会把目标
+    # 缩到几乎没有。抓取量仍受 max_recommended_pages 限制，是逐步逼近的长期目标。
+    cnt = db.counts(conn)
+    pos_db, neg_existing = cnt["pos"], cnt["neg"]
+    target_neg = int(pos_db * float(ccfg["negative_ratio"]))
     need = max(0, target_neg - neg_existing)
-    print(f"[负样本①] 库中已有 {neg_existing}，目标约 {target_neg}（收藏数×{ccfg['negative_ratio']}），"
-          f"还需新增 {need}（老化窗口 {feed_aging} 天内的新作暂记为未标注）")
+    print(f"[负样本①] 库中已有负样本 {neg_existing}，目标约 {target_neg}"
+          f"（库中正样本 {pos_db}×{ccfg['negative_ratio']}），还需新增 {need}"
+          f"（老化窗口 {feed_aging} 天内的新作暂记为未标注）")
     neg_new = 0
     if need > 0:
         print("[负样本①] 正在拉取个性化推荐流…")
