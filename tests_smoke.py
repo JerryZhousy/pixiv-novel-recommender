@@ -617,6 +617,7 @@ def main():
         print(f"{PASS_MARK} 订阅窗口：固定回看 {lookback} 天（非「上次抓取之后」），"
               "旧游标自动往前推不漏抓")
 
+
         import joblib
         model_t = joblib.load(model_path)
         sub_items = subscribe.score_and_render_items(conn, model_t, ["R-18"], {})
@@ -670,6 +671,41 @@ def main():
         conn.execute("DELETE FROM novels WHERE novel_id IN (37005, 37006)")
         conn.commit()
         print(f"{PASS_MARK} 订阅展示上限：max_items 按分数取前 N")
+
+        # 作品级缓存：抓到的旧作品若已标注（收藏/反馈）或已评分（展示过），
+        # 直接用库里的缓存跳过写入——搜索照常，省下的是重复处理
+        db.upsert_novel(conn, fake_novel(37007, ["奇幻"], 101),
+                        label=None, label_source="subscription")
+        db.record_feedback(conn, 37007, "like")        # 已标注 → 命中缓存
+        db.upsert_novel(conn, fake_novel(37008, ["奇幻"], 101),
+                        label=None, label_source="subscription")
+        db.record_score(conn, 37008, 0.5, [])          # 已评分 → 命中缓存
+
+        class FakeSubClientCached(FakeSubClient):
+            def search_novels(self, word, **kw):
+                self.calls.append((word, kw))
+                return iter([fake_novel(37007, ["奇幻"], 101),
+                             fake_novel(37008, ["奇幻"], 101),
+                             fake_novel(37009, ["奇幻"], 101)])   # 未入库 → 应写入
+
+        fc_c = FakeSubClientCached()
+        written = []
+        orig_upsert = db.upsert_novel
+        db.upsert_novel = lambda *a, **k: (
+            written.append(int(a[1]["id"])), orig_upsert(*a, **k))[1]
+        try:
+            n_written = subscribe.crawl_new(conn, fc_c, cfg_sub, tags)
+        finally:
+            db.upsert_novel = orig_upsert
+        assert written == [37009], f"已缓存的作品不应重复写入: {written}"
+        assert n_written == 1, f"返回值应为实际写入数: {n_written}"
+        row_c = conn.execute(
+            "SELECT label, label_source FROM novels WHERE novel_id=37007").fetchone()
+        assert row_c["label"] == 1 and row_c["label_source"] == "explicit_like",             f"缓存作品被误改写: {dict(row_c)}"
+        print(f"{PASS_MARK} 作品级缓存：已标注/已评分的旧作品抓到即跳过写入，只处理新作")
+        conn.execute("DELETE FROM scores WHERE novel_id IN (37007, 37008, 37009)")
+        conn.execute("DELETE FROM novels WHERE novel_id IN (37007, 37008, 37009)")
+        conn.commit()
 
         # ---- 标签屏蔽名单：报告页 🏷 按钮写入 data/blocked_tags.yaml，与 config 合并 ----
         from core import blocklist

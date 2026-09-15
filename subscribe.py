@@ -9,6 +9,9 @@
   - 抓取窗口固定回看 lookback_days 天（默认 30），而不是"上次抓取之后"：
     天天跑也能拿到整段窗口内的新作，报告不会只剩最近一天的作品；
     游标只用于"上次跑得更早"时把窗口再往前推（不漏抓），见 crawl_new
+  - 作品级缓存：抓到已在缓存里的作品（已标注/已评分）直接用库里的数据，
+    不再重复写入——窗口固定回看多天，同一部作品每天都会被搜到，
+    缓存让频繁运行省下重复处理（搜索照常，才能发现刚发布的新作）
 """
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -96,8 +99,13 @@ def crawl_new(conn, client, cfg, tags, run_id=None):
       - 天天跑：起点固定为 lookback_days 天前，报告里是整段窗口的新作，
         而不是只剩"上次运行到现在"这一天
       - 隔了很久没跑：起点取更早的游标，不会漏掉这段时间
-    作品以 label=NULL、source=subscription 入库（重复抓到由 upsert 幂等去重）。
-    返回抓取数量；run_id 记录本次运行批次（首次入库时写入）。
+
+    作品级缓存：窗口固定回看多天，同一部作品会被反复抓到——已标注（收藏/反馈/
+    老化）或已评分（报告展示过）的作品再写一次不会改变任何结果，直接用库里的
+    缓存跳过（`db.cached_candidate_ids`），只对新增与未处理的候选走 upsert。
+    搜索本身照常进行（才能发现刚发布的新作），省下的是重复写入与标签解析。
+    作品以 label=NULL、source=subscription 入库；run_id 记录本次运行批次。
+    返回本次实际写入（新增/更新）的数量。
     """
     scfg = cfg.get("subscribe") or {}
     today = datetime.now().date()
@@ -114,11 +122,26 @@ def crawl_new(conn, client, cfg, tags, run_id=None):
             last_date = datetime.fromisoformat(last).date()
             start = min(last_date, window_start)   # 游标更早则往前推，避免漏抓
         start_s, end = start.isoformat(), today.isoformat()
+        # 先收齐本标签窗口内的结果，再一次性判定哪些已缓存
+        batch = list(client.search_novels(
+            tag, max_pages=max_pages, sort="date_desc",
+            search_target="exact_match_for_tags",
+            start_date=start_s, end_date=end))
+        ids = []
+        for n in batch:
+            try:
+                ids.append(int(n["id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        cached = db.cached_candidate_ids(conn, ids)
         count = 0
-        for n in client.search_novels(
-                tag, max_pages=max_pages, sort="date_desc",
-                search_target="exact_match_for_tags",
-                start_date=start_s, end_date=end):
+        for n in batch:
+            try:
+                nid = int(n["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if nid in cached:
+                continue                      # 已缓存：直接用库里的，不再重复处理
             label = 1 if n.get("is_bookmarked") else None
             db.upsert_novel(conn, n, label=label,
                             label_source="bookmark_feed" if label == 1
@@ -126,12 +149,13 @@ def crawl_new(conn, client, cfg, tags, run_id=None):
             count += 1
         # 只有确实抓到作品才推进游标：搜索失败（网络异常被内部吞掉）时
         # 不推进，避免下次漏抓这段窗口
-        if count > 0:
+        if ids:
             db.set_tag_last_crawl(conn, tag,
                                   datetime.now().isoformat(timespec="seconds"))
         crawled += count
-        print(f"[订阅] 「{tag}」{start_s} ~ {end}：抓到 {count} 部"
-              f"（回看 {lookback_days} 天）")
+        print(f"[订阅] 「{tag}」{start_s} ~ {end}：抓到 {len(ids)} 部"
+              f"（回看 {lookback_days} 天：新增/更新 {count}，"
+              f"缓存命中 {len(ids) - count}）")
     return crawled
 
 

@@ -252,6 +252,32 @@ def get_scored_ids(conn):
     return {r["novel_id"] for r in conn.execute("SELECT novel_id FROM scores")}
 
 
+def cached_candidate_ids(conn, ids):
+    """返回其中"已缓存、无需再处理"的作品 id 集合。
+
+    判据 = 已入库（novels 有行）且满足其一：
+      - 已标注（label 非 NULL）：收藏/反馈/老化都已定案，再抓到不改变结论
+      - 已评分（scores 有行）：报告展示过，且打分只做一次
+    订阅窗口固定回看多天，这些作品每次都会被抓到，重复写入不会改变任何结果，
+    故调用方可直接跳过（未标注且未评分的候选不在此列：它们仍需刷新元数据，
+    也是"抓取时发现已收藏 → 升级正样本"的通道）。
+    """
+    ids = [int(i) for i in (ids or [])]
+    if not ids:
+        return set()
+    out = set()
+    # SQLite 变量数有上限，分批查询
+    for i in range(0, len(ids), 900):
+        chunk = ids[i:i + 900]
+        q = ("SELECT n.novel_id FROM novels n LEFT JOIN scores s "
+             "ON s.novel_id = n.novel_id "
+             "WHERE n.novel_id IN (%s) "
+             "AND (n.label IS NOT NULL OR s.novel_id IS NOT NULL)"
+             % ",".join("?" * len(chunk)))
+        out.update(int(r["novel_id"]) for r in conn.execute(q, chunk))
+    return out
+
+
 # ---------- 标注规则（采集与推荐两侧共用） ----------
 # 已收藏 = 正样本（可靠）；
 # feed 未收藏 = 「已曝光但未标注」：老化窗口内只记元数据（NULL），
