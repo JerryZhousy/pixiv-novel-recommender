@@ -265,7 +265,9 @@ def main():
         assert "命中标签：R-18" in report, "屏蔽明细未列出命中标签"
         assert "稍后再看" in main_part and "sendLater" in report, \
             "报告缺少「稍后再看」按钮或其处理函数"
+        import re
         assert 'onclick="return openRead(this)"' in main_part and "reportRead" in report, "作品链接缺少点击上报/新窗口打开（openRead）"
+        assert re.search(r"function applyTagBlock\(\).*?closeTagModal\(\)", report, re.S),             "屏蔽选中后应关闭屏蔽标签弹窗"
         print(f"{PASS_MARK} 打分+屏蔽+报告：新 {stats['new']} / 屏蔽 {stats['blocked']} / 展示 {stats['shown']}")
 
         # 手机版报告：与电脑版同一份数据的触屏布局（server.py /m 路由与启动二维码指向它）

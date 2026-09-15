@@ -210,6 +210,7 @@ function applyTagBlock() {
       var msg = [];
       if (add.length) msg.push('新增 ' + add.length);
       if (remove.length) msg.push('取消 ' + remove.length);
+      closeTagModal();   // 应用成功后直接关窗，不必再手动点 ✕
       alert('屏蔽标签已更新（' + msg.join('，') + '）。下次 recommend.py 生效。');
     })
     .catch(function (e) { alert('更新屏蔽标签失败：' + e.message); });
