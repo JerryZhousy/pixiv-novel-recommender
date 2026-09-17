@@ -22,6 +22,7 @@
   .badge.series{background:#e8f0fd;color:#1a56b8}
   .badge.r18b{background:#fde8e8;color:#c0392b}
   .badge.boost{background:#fff7e0;color:#b8860b}
+  .badge.source{background:#e9f7f1;color:#18794e}
   .fb{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
   .fb button{white-space:nowrap}
   .fb button{font-size:12px;border:1px solid #d8dde5;background:#fff;border-radius:6px;
@@ -136,6 +137,7 @@
           <a href="{{ it.url }}" target="_blank" rel="noopener" data-id="{{ it.novel_id }}" onclick="return openRead(this)">{{ it.title }}</a>
           {% if it.is_series %}<span class="badge series">系列</span>{% endif %}
           {% if it.r18 %}<span class="badge r18b">R-18</span>{% endif %}
+          {% if it.source_badge %}<span class="badge source">{{ it.source_badge }}</span>{% endif %}
           {% if it.boosted %}<span class="badge boost">★ 高价值：{{ it.boost_tags|join('、') }}</span>{% endif %}
         </div>
         <div class="by">作者：{{ it.author }}</div>

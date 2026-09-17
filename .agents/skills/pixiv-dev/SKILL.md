@@ -24,9 +24,9 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 | `core/blocklist.py` | 报告页「🏷」点选的补充屏蔽标签（data/blocked_tags.yaml） | 与 config.blocked_tags 在 `recommend.resolve_blocked_tags` 合并 |
 | `core/pixiv_client.py` | App API 封装、限速、分页迭代器 | 三个通道的翻页方式不同（next_url/游标/停滞兜底） |
 | `core/web_client.py` | 网页 ajax（PHPSESSID 阅读历史） | 解析尽量宽容，历史格式未公开 |
-| `collect_data.py` | 正样本 + 5 个负样本通道 + 老化转正 | 各通道顺序、`break` 提前结束逻辑有依赖 |
+| `collect_data.py` | 正样本 + 3 个候选通道（推荐/关注/新作，首次入库一律 NULL）+ 2 个直接负样本通道 + 老化转正 | 各通道顺序、`break` 提前结束逻辑有依赖 |
 | `train.py` | 训练、时间切分评估、口味画像、模型保存 | 评估的"去泄漏"（top_authors 只取训练段）不能破坏 |
-| `recommend.py` | 打分、屏蔽/加权、MMR 重排、渲染报告 | 打分即"已曝光"（scores 表），与 label 解耦 |
+| `recommend.py` | 打分、屏蔽/加权、MMR 重排、渲染报告 | 打分即"进报告"（scores 表管去重/展示），与 label 解耦 |
 | `subscribe.py` | 订阅标签增量抓取 | 作品 label=NULL/source=subscription，永不参与训练 |
 | `tune_boost.py` | 按收藏率自动生成标签倍率 | 中评不计入收藏率统计（与 train 口径一致） |
 | `server.py` | 反馈服务器（密码登录/会话 Cookie/曝光上报） | CORS 只允许 `https://www.pixiv.net` |
@@ -39,7 +39,7 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
    👎 粘性（只有👍能覆盖）、窗口内 NULL 不能被弱负通道转 0。能越窗的强信号只有
    `read_unbookmarked` 和 `explicit_dislike`（`db.STRONG_NEGATIVE_SOURCES`）。
 2. **已曝光 ≠ 已标注**：`scores` 表管去重/展示，`novels.label` 管训练，两者解耦。
-   打分入库的新作在老化窗口内必须保持 NULL。
+   打分入库的候选在点击（或关注首次抓取）满窗口前必须保持 NULL——首次发现绝不直接判负。
 3. **反馈严重度只升不降**：`👍(3) > 👎(2) > 🚫(1) > 😐(0)`，规则见
    `db.record_feedback`。新增档位必须接入这套 severity 比较而不是另写覆盖逻辑。
 4. **样本权重两层**：实际权重 = 类平衡系数（train.py 算）× 来源权重

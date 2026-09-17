@@ -2,9 +2,9 @@
 
 正样本：你的小说收藏（公开+私密）
 负样本：
-  ① 推荐流未收藏（难负样本，带老化窗口：窗口内只记元数据不参与训练）
-  ② 关注作者新作未收藏（作者对口、作品没看上，老化窗口防"还没来得及看"误判）
-  ③ 全站最新小说（novel_new，简单负样本：与难负样本混合，缓解选择偏差）
+  ① 推荐流候选（点击后满老化窗口仍未收藏，才成为难负样本）
+  ② 关注作者新作（从本地首次抓取起算老化，过窗未收藏才成为难负样本）
+  ③ 全站最新小说/检索采样（点击后才可能成为负样本）
 
 标签语义详见 db.py 模块注释；可反复运行，全部增量入库。
 """
@@ -40,7 +40,7 @@ def play_done_sound():
 
 
 def auto_negative_tags(rows, cfg, blocked_tags):
-    """从已标注语料挑「过于频繁」的通用标签，补充简单负样本检索词。
+    """从已标注语料挑「过于频繁」的通用标签，补充新作候选检索词。
 
     「过于频繁」= 出现数 ≥ max(easy_negative_auto_min_support,
     easy_negative_auto_ratio × 语料量)——比例阈值配绝对下限，语料小时
@@ -96,20 +96,20 @@ def auto_negative_tags(rows, cfg, blocked_tags):
 
 
 def easy_negative_search_words(cfg, rows, blocked_tags):
-    """简单负样本检索词池：config 手写词在前 + 自动高频标签补充（重复保留手写版本）。"""
+    """新作候选检索词池：config 手写词在前 + 自动高频标签补充（重复保留手写版本）。"""
     ccfg = cfg["collect"]
     manual = [w for w in (ccfg.get("easy_negative_words") or []) if w]
     out = list(manual)
     n_auto = int(ccfg.get("easy_negative_auto_tags", 3) or 0)
     if n_auto <= 0:
-        print("[负样本③] 自动补充检索词：0 个（easy_negative_auto_tags=0，已关闭）")
+        print("[候选③] 自动补充检索词：0 个（easy_negative_auto_tags=0，已关闭）")
         return out
     added = [t for t in auto_negative_tags(rows, cfg, blocked_tags) if t not in out]
     if added:
         out.extend(added)
-        print(f"[负样本③] 自动补充检索词：{added}")
+        print(f"[候选③] 自动补充检索词：{added}")
     else:
-        print("[负样本③] 自动补充检索词：0 个（无落入收藏率中性带的高频通用标签，"
+        print("[候选③] 自动补充检索词：0 个（无落入收藏率中性带的高频通用标签，"
               "达标词可能已在手写列表中）")
     return out
 
@@ -144,39 +144,41 @@ def main(cfg=None, db_path=None):
                 conn.commit()
     conn.commit()
 
-    # ---- 负样本①：推荐流未收藏（老化窗口内的先只记元数据）----
+    # ---- 候选①：推荐流未收藏（点击后才可能老化为负样本）----
     feed_aging = float(ccfg.get("feed_aging_days", 7))
     # 目标按**库中正样本总数**（收藏规模）算，而不是本次增量拉到的条数：书签按
     # 收藏时间倒序，命中已入库就会提前结束（常常只有个位数），用它算会把目标
     # 缩到几乎没有。抓取量仍受 max_recommended_pages 限制，是逐步逼近的长期目标。
+    # 计数器仍用"负样本缺口"：它现在衡量的是**候选池规模**（推荐候选要点开读过
+    # 满窗才转负，所以每次只补缺口那么多部，避免无上限翻页）。
     cnt = db.counts(conn)
     pos_db, neg_existing = cnt["pos"], cnt["neg"]
     target_neg = int(pos_db * float(ccfg["negative_ratio"]))
     need = max(0, target_neg - neg_existing)
-    print(f"[负样本①] 库中已有负样本 {neg_existing}，目标约 {target_neg}"
-          f"（库中正样本 {pos_db}×{ccfg['negative_ratio']}），还需新增 {need}"
-          f"（老化窗口 {feed_aging} 天内的新作暂记为未标注）")
-    neg_new = 0
+    print(f"[候选①] 库中已有负样本 {neg_existing}（含已过窗转正的），负样本目标约 {target_neg}"
+          f"（库中正样本 {pos_db}×{ccfg['negative_ratio']}），本次最多再收 {need} 部推荐候选"
+          f"（点击后满 {feed_aging} 天才转负）")
+    candidate_new = 0
     if need > 0:
-        print("[负样本①] 正在拉取个性化推荐流…")
+        print("[候选①] 正在拉取个性化推荐流…")
         for n in warn_missing_bookmark_flag(
                 client.recommended(int(ccfg["max_recommended_pages"])), state):
             label, source = db.classify_feed_item(n, feed_aging, "recommended")
             res = db.upsert_novel(conn, n, label=label, label_source=source,
                                   run_id=run_id)
-            if res["inserted"] and label == 0:
-                neg_new += 1
-                if neg_new % 30 == 0:
-                    print(f"  新增负样本 {neg_new}…")
+            if res["inserted"] and label is None:
+                candidate_new += 1
+                if candidate_new % 30 == 0:
+                    print(f"  新增待处理候选 {candidate_new}…")
                     conn.commit()
-            if neg_new >= need:
+            if candidate_new >= need:
                 break
     conn.commit()
 
-    # ---- 负样本②：关注作者新作（老化窗口）----
+    # ---- 候选②：关注作者新作（首次抓取后老化窗口）----
     if ccfg.get("follow_feed", True):
         aging = float(ccfg.get("follow_aging_days", 7))
-        print(f"[负样本②] 拉取关注作者新作（老化窗口 {aging} 天）…")
+        print(f"[候选②] 拉取关注作者新作（首次抓取后老化窗口 {aging} 天）…")
         seen_n = 0
         for n in warn_missing_bookmark_flag(
                 client.following_novels(int(ccfg.get("follow_max_pages", 20))), state):
@@ -184,19 +186,19 @@ def main(cfg=None, db_path=None):
             db.upsert_novel(conn, n, label=label, label_source=source, run_id=run_id)
             seen_n += 1
 
-    # ---- 负样本③：简单负样本（跨时间采样，缓解"新=负"的时间混淆）----
+    # ---- 候选③：新作/检索采样（点击后才可能老化为负样本）----
     if ccfg.get("easy_negatives", True):
         want = int(ccfg.get("easy_negative_count", 100))
-        easy_new = 0
+        candidate_count = 0
 
         def _add(n):
-            """老化窗口保护：新作先记 NULL（new_recent），老作直接标负。"""
-            nonlocal easy_new
+            """新作采样首次入库只作为待处理候选，不按发布日期直接标负。"""
+            nonlocal candidate_count
             label, source = db.classify_feed_item(n, feed_aging, "new")
             res = db.upsert_novel(conn, n, label=label, label_source=source,
                                   run_id=run_id)
-            if res["inserted"] and res["label"] == 0:
-                easy_new += 1
+            if res["inserted"] and res["label"] is None:
+                candidate_count += 1
 
         # 已标注行只取一次：高频标签统计用，屏蔽作品的剔除口径与训练一致
         exclude_blocked = not bool(cfg["recommend"].get("blocked_tags_as_negatives"))
@@ -208,24 +210,24 @@ def main(cfg=None, db_path=None):
         if words:
             # 跨时间采样：配置的检索词 + date_asc 取老作品（新作品由 novel_new 覆盖）
             word = random.choice(words)
-            print(f"[负样本③] 检索词「{word}」（date_asc，取老作品）…")
+            print(f"[候选③] 检索词「{word}」（date_asc，取老作品）…")
             for n in client.search_novels(word, max_pages=int(ccfg.get("easy_max_pages", 10))):
-                if easy_new >= want:
+                if candidate_count >= want:
                     break
-                before = easy_new
+                before = candidate_count
                 _add(n)
-                from_search += easy_new - before
-        if easy_new < want:
-            print(f"[负样本③] 拉取全站最新小说补足（已 {easy_new}/{want}）…")
+                from_search += candidate_count - before
+        if candidate_count < want:
+            print(f"[候选③] 拉取全站最新小说补足（已 {candidate_count}/{want}）…")
             for n in client.new_novels(int(ccfg.get("easy_max_pages", 10))):
-                if easy_new >= want:
+                if candidate_count >= want:
                     break
                 _add(n)
         if words:
             src = f"其中检索采样 {from_search} 部"
         else:
             src = "全部来自最新作品（可配置 easy_negative_words 跨时间采样）"
-        print(f"[负样本③] 新增简单负样本 {easy_new} 部（{src}）")
+        print(f"[候选③] 新增新作/检索候选 {candidate_count} 部（{src}）")
 
     # ---- 负样本④：已读未收藏（网页版阅读历史，Premium 功能，需 PHPSESSID）----
     web_cfg = cfg.get("web") or {}
@@ -266,7 +268,7 @@ def main(cfg=None, db_path=None):
     conn.commit()
 
     c = db.counts(conn)
-    print(f"[完成] 本次处理收藏 {pos_total}（新增 {pos_new}）｜推荐流新增负样本 {neg_new}")
+    print(f"[完成] 本次处理收藏 {pos_total}（新增 {pos_new}）｜推荐流新增候选 {candidate_new}")
     print(f"[完成] 老化转正 {aged} 部 ｜ 库中现有：正样本 {c['pos']} ｜ 负样本 {c['neg']} ｜ 共 {c['total']} 部")
     if c["pos"] > 0:
         print("下一步：python train.py")

@@ -27,15 +27,15 @@ collect:
   bookmark_restrict: "both"
   # 负样本目标 = 库中正样本总数 × 这个倍率（1.0 = 与收藏数量相当）
   negative_ratio: 2.0
-  # 负样本①推荐流：单次最多翻多少页（供大于求时会被提前翻完）
+  # 候选①推荐流：单次最多翻多少页（按负样本缺口抓取候选；点击后才会转负）
   max_recommended_pages: 100
-  # 负样本②关注作者新作
+  # 候选②关注作者新作（从本地首次抓取后开始老化）
   follow_feed: true
   follow_aging_days: 7
   follow_max_pages: 20
-  # 推荐流作品的"过窗未收藏→转负"天数（未处理的作品不会因此消失，见 README）
+  # 推荐流/新作候选点击后的"过窗未收藏→转负"天数（未点击不会转负，见 README）
   feed_aging_days: 7
-  # 负样本③简单负样本（跨时间采样，可无限供给，补量主力）
+  # 候选③新作/检索采样（点击后才可能转负；数量限制避免单次抓取过多）
   easy_negatives: true
   easy_negative_count: 100
   easy_max_pages: 10
@@ -81,9 +81,9 @@ train:
     fixed_fallback: true
   # 各负样本来源的训练权重（PU 式相对强度；数字越大越可信、影响越大）
   negative_weights:
-    recommended_unbookmarked: 0.5   # 推荐流曝光未收藏（难负样本，降权）
-    follow_unbookmarked: 1.0        # 关注作者新作未收藏
-    new_unbookmarked: 1.0           # 全站新作/检索抽样
+    recommended_unbookmarked: 0.5   # 推荐流点击后过窗未收藏（难负样本，降权）
+    follow_unbookmarked: 1.0        # 关注作者新作首次抓取后过窗未收藏
+    new_unbookmarked: 1.0           # 新作/检索采样点击后过窗（旧库历史行也沿用此权重）
     read_unbookmarked: 0.7          # 已读未收藏（Premium 阅读历史）
     clicked_unbookmarked: 0.7       # 报告里点开链接读过但没收藏
     title_skipped: 0.3              # 插件"看到过标题"过窗

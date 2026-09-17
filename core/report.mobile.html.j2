@@ -31,6 +31,7 @@
   .badge.series{background:#e8f0fd;color:#1a56b8}
   .badge.r18b{background:#fde8e8;color:#c0392b}
   .badge.boost{background:#fff7e0;color:#b8860b}
+  .badge.source{background:#e9f7f1;color:#18794e}
   .by{font-size:13px;color:#666;margin:5px 0 0}
   .tags{margin:8px 0 0;display:flex;flex-wrap:wrap;gap:6px}
   .tag{font-size:12px;background:#eef1f6;border-radius:4px;padding:3px 9px;color:#445}
@@ -139,6 +140,7 @@
           <a href="{{ it.url }}" target="_blank" rel="noopener" data-id="{{ it.novel_id }}" onclick="return openRead(this)">{{ it.title }}</a>
           {% if it.is_series %}<span class="badge series">系列</span>{% endif %}
           {% if it.r18 %}<span class="badge r18b">R-18</span>{% endif %}
+          {% if it.source_badge %}<span class="badge source">{{ it.source_badge }}</span>{% endif %}
           {% if it.boosted %}<span class="badge boost">★ {{ it.boost_tags|join('、') }}</span>{% endif %}
         </div>
       </div>

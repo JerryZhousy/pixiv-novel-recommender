@@ -138,6 +138,13 @@ def novel_url(novel_id):
     return f"https://www.pixiv.net/novel/show.php?id={novel_id}"
 
 
+_SOURCE_BADGES = {
+    "recommended_recent": "推荐流",
+    "follow_recent": "关注作者",
+    "new_recent": "新作采样",
+}
+
+
 def to_item(rec, score, matched):
     tags = rec["tags"]
     if isinstance(tags, str):
@@ -157,6 +164,7 @@ def to_item(rec, score, matched):
         "score": float(score),
         "score_pct": int(round(float(score) * 100)),
         "blocked_by": list(matched),
+        "source_badge": _SOURCE_BADGES.get(rec.get("label_source"), ""),
     }
 
 
@@ -164,9 +172,9 @@ def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=
                series_likes=None, run_id=None):
     """对推荐流中的新作品打分并入库，返回 (shown, blocked_list, new_count)。
 
-    标签语义（PU 式）：打分即"已曝光"，但训练标签要等老化窗口：
-    窗口内的未收藏新作 label=NULL（recommended_recent，不参与训练），
-    超窗仍未收藏才转负（recommended_unbookmarked，训练时降权）。
+    标签语义（PU 式）：打分只表示"进了报告"，训练标签要等你真的点开读过：
+    首次入库的未收藏新作一律 label=NULL（recommended_recent，不参与训练），
+    点开链接读过且满老化窗口仍未收藏才转负（recommended_unbookmarked，训练时降权）。
     之后你收藏了它，收藏永远赢。boost_map 为高价值标签 → 倍率。
     """
     boost_map = boost_map or {}
@@ -210,7 +218,7 @@ def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=
         db.record_score(conn, nid, score, matched)
         new_count += 1
 
-        item = to_item(rec, score, matched)
+        item = to_item({**rec, "label_source": source}, score, matched)
         item["boost_tags"] = matched_boost
         item["boosted"] = bool(matched_boost)
         if bookmarked:
@@ -225,7 +233,7 @@ def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=
 
 def pending_recommend_items(conn, model, blocked_tags, boost_map=None,
                             series_likes=None, exclude_ids=None, limit=500):
-    """补充"已曝光但还没处理"的历史推荐作品，返回展示项（格式同 score_feed）。
+    """补充尚未处理的历史候选，返回展示项（格式同 score_feed）。
 
     报告不应只含本次新抓的：窗口内曝光过、你还没处理的（label=NULL——没点链接
     去读、没打过分、没收藏、也还没过老化窗）更该留在报告里等处理。
@@ -237,15 +245,15 @@ def pending_recommend_items(conn, model, blocked_tags, boost_map=None,
     """
     boost_map = boost_map or {}
     exclude_ids = exclude_ids or set()
-    # 没在报告里出现过的排前面（展示过的写有 impressions.shown_at）：推荐流候选
-    # 展示量，这样每轮都能轮到新的一批，而不是高分的那几十部反复占位
+    # 没在报告里出现过的排前面（展示过的写有 impressions.shown_at），让推荐、关注和
+    # 新作采样候选都能轮到；尚未评分的关注/新作也必须进入池子。
     rows = conn.execute(
         """SELECT n.* FROM novels n
-           JOIN scores s ON s.novel_id = n.novel_id
+           LEFT JOIN scores s ON s.novel_id = n.novel_id
            LEFT JOIN impressions i ON i.novel_id = n.novel_id
            WHERE n.label IS NULL
              AND n.label_source IN ('recommended_recent', 'follow_recent', 'new_recent')
-           ORDER BY (i.shown_at IS NOT NULL) ASC, s.score DESC
+           ORDER BY (i.shown_at IS NOT NULL) ASC, COALESCE(s.score, 0) DESC
            LIMIT ?""", (int(limit),)).fetchall()
     recs = [dict(r) for r in rows if r["novel_id"] not in exclude_ids]
     if not recs:

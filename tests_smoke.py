@@ -111,14 +111,14 @@ def main():
         recent_n = fake_novel(40002, ["奇幻"], 101, create_date=now_iso)
         bm_n = fake_novel(40003, ["奇幻"], 101, create_date="2024-01-01T00:00:00+09:00",
                           bookmarked=True)
-        assert db.classify_feed_item(old_n, 7, "follow") == (0, "follow_unbookmarked")
+        assert db.classify_feed_item(old_n, 7, "follow") == (None, "follow_recent")
         assert db.classify_feed_item(recent_n, 7, "follow") == (None, "follow_recent")
         assert db.classify_feed_item(bm_n, 7, "follow") == (1, "follow_bookmark")
-        assert db.classify_feed_item(old_n, 7, "recommended") == (0, "recommended_unbookmarked")
+        assert db.classify_feed_item(old_n, 7, "recommended") == (None, "recommended_recent")
         assert db.classify_feed_item(bm_n, 7, "recommended") == (1, "bookmark_feed")
-        assert db.classify_feed_item(old_n, 7, "new") == (0, "new_unbookmarked")
+        assert db.classify_feed_item(old_n, 7, "new") == (None, "new_recent")
         assert db.classify_feed_item(recent_n, 7, "new") == (None, "new_recent")
-        print(f"{PASS_MARK} 标注规则：新作记 NULL / 过窗转负 / 已收藏转正（三通道共用）")
+        print(f"{PASS_MARK} 标注规则：首次发现一律记 NULL / 已收藏转正（三通道共用）")
 
         # 窗口保护：弱负样本（new_unbookmarked 等）不能把 *_recent 未标注转负；
         # 强信号（read_unbookmarked，用户真的打开过）可以
@@ -192,6 +192,7 @@ def main():
         db.upsert_novel(conn, fake_novel(40004, ["奇幻"], 102,
                                          create_date="2024-01-01T00:00:00+09:00"),
                         label=None, label_source="follow_recent")
+        conn.execute("UPDATE novels SET first_seen='2024-01-01T00:00:00' WHERE novel_id=40004")
         db.upsert_novel(conn, fake_novel(40005, ["奇幻"], 102, create_date=now_iso),
                         label=None, label_source="follow_recent")
         db.upsert_novel(conn, fake_novel(40006, ["校园"], 202,
@@ -204,25 +205,52 @@ def main():
                      "40006")
         db.upsert_novel(conn, fake_novel(40007, ["校园"], 202, create_date=now_iso),
                         label=None, label_source="recommended_recent")
-        aged = db.age_unlabeled(conn, {"follow_recent": 7, "recommended_recent": 7})
+        db.upsert_novel(conn, fake_novel(40008, ["校园"], 202,
+                                         create_date="2024-01-01T00:00:00+09:00"),
+                        label=None, label_source="new_recent")
+        db.record_click(conn, 40008)
+        conn.execute("UPDATE impressions SET clicked_at="
+                     "'2024-01-01T00:00:00' WHERE novel_id=40008")
+        db.upsert_novel(conn, fake_novel(40009, ["校园"], 202,
+                                         create_date="2024-01-01T00:00:00+09:00"),
+                        label=None, label_source="new_recent")
+        # 点击了但还没满窗口：同样保持 NULL（"满 7 天才转负"的另一半规则）
+        db.upsert_novel(conn, fake_novel(40010, ["校园"], 202,
+                                         create_date="2024-01-01T00:00:00+09:00"),
+                        label=None, label_source="recommended_recent")
+        db.record_click(conn, 40010)   # clicked_at = 现在
+        aged = db.age_unlabeled(conn, {"follow_recent": 7, "recommended_recent": 7,
+                                       "new_recent": 7})
         lab = {r["novel_id"]: r["label"] for r in
                conn.execute("SELECT novel_id, label FROM novels WHERE novel_id>=40004")}
-        assert aged >= 2 and lab[40004] == 0 and lab[40005] is None \
-            and lab[40006] == 0 and lab[40007] is None, f"老化转正错误: aged={aged}, {lab}"
-        print(f"{PASS_MARK} 老化转正：过窗作品→负样本，窗口内保持 NULL（关注流+推荐流）")
+        assert aged == 3 and lab[40004] == 0 and lab[40005] is None \
+            and lab[40006] == 0 and lab[40007] is None and lab[40008] == 0 \
+            and lab[40009] is None and lab[40010] is None, \
+            f"老化转正错误（只有满窗口的才该转负）: aged={aged}, {lab}"
+        print(f"{PASS_MARK} 老化转正：关注从首次抓取起算；推荐/新作仅点击后满窗转负")
+        # 没有点击证据的候选绝不进入训练集（PU 语义：未收藏 ≠ 不喜欢）
+        trained = {r["novel_id"] for r in db.load_labeled(conn, exclude_blocked=False)}
+        assert not {40005, 40007, 40009, 40010} & trained, \
+            f"未点击候选混进了训练集: {sorted({40005, 40007, 40009, 40010} & trained)}"
+        print(f"{PASS_MARK} 未点击候选不进训练集（已过期也不判负）")
 
-        # 缺失发布日期的作品：视为已过窗（否则永久滞留 NULL）
+        # 缺失发布日期不能绕过点击保护；点击后仍按点击时间正常转负
         nodate = fake_novel(46001, ["奇幻"], 104, create_date="")
-        assert db.classify_feed_item(nodate, 7, "recommended") ==             (0, "recommended_unbookmarked")
+        assert db.classify_feed_item(nodate, 7, "recommended") ==             (None, "recommended_recent")
         db.upsert_novel(conn, nodate, label=None, label_source="recommended_recent")
-        db.record_impressions(conn, [46001])   # 先展示过才会进入老化
+        db.record_click(conn, 46001)
         conn.execute("UPDATE impressions SET clicked_at="
                      "'2024-01-01T00:00:00' WHERE novel_id="
                      "46001")
         db.age_unlabeled(conn, {"recommended_recent": 7})
         row_nd = conn.execute("SELECT label FROM novels WHERE novel_id=46001").fetchone()
         assert row_nd["label"] == 0, f"缺失日期作品未能过窗转负: {dict(row_nd)}"
-        print(f"{PASS_MARK} 缺失日期的作品视为已过窗，可正常转负")
+        print(f"{PASS_MARK} 缺失日期不绕过点击保护，点击后可正常转负")
+
+        # 保持后续报告集成场景隔离：这些未点击候选只服务于上面的老化断言。
+        conn.execute("DELETE FROM novels WHERE novel_id IN (40005, 40007, 40009, 40010)")
+        conn.execute("DELETE FROM impressions WHERE novel_id IN (40005, 40007, 40009, 40010)")
+        conn.commit()
 
         w = db.sample_weights(
             [{"label": 0, "label_source": "recommended_unbookmarked"},
@@ -344,7 +372,10 @@ def main():
         feed_recent = [fake_novel(34001, ["奇幻", "战斗"], 101, create_date=now_iso)]
         st_recent = recommend.main(cfg, db_path=db_path, model_path=model_path,
                                    feed=feed_recent, open_browser=False)
-        assert st_recent["shown"] == 1, f"窗口内新作应正常展示: {st_recent}"
+        assert st_recent["shown"] >= 1, f"窗口内新作应正常展示: {st_recent}"
+        # 未点击的旧候选会持续补进报告，故 shown 总数不固定；要断言的是本批新作确实在报告里
+        recent_main = (tmp / "report.html").read_text(encoding="utf-8").split("<details>")[0]
+        assert "测试小说34001" in recent_main, "本次新抓的窗口内新作没进报告正文"
         row = conn.execute(
             "SELECT label, label_source FROM novels WHERE novel_id=34001").fetchone()
         assert row["label"] is None and row["label_source"] == "recommended_recent", \
@@ -883,12 +914,29 @@ def main():
         pend_ex = recommend.pending_recommend_items(
             conn, model_t, [], {}, exclude_ids={39001, 39002})
         assert all(i["novel_id"] not in (39001, 39002) for i in pend_ex),             "本次已展示过的作品不应重复补充"
+        # 关注/新作候选在采集时没有 scores，也必须能进报告并带来源徽标。
+        db.upsert_novel(conn, fake_novel(39003, ["奇幻"], 101),
+                        label=None, label_source="follow_recent")
+        db.upsert_novel(conn, fake_novel(39004, ["校园"], 101),
+                        label=None, label_source="new_recent")
+        pend_items = recommend.pending_recommend_items(conn, model_t, [], {})
+        pending_sources = {i["novel_id"]: i["source_badge"] for i in pend_items}
+        assert pending_sources[39003] == "关注作者" and pending_sources[39004] == "新作采样", \
+            f"未评分候选未进报告或来源徽标错误: {pending_sources}"
+        # 徽标要真的渲染进报告（桌面版与手机版一致）
+        html_badge = recommend.render_report(cfg, pend_items, [], 0, None)
+        mhtml_badge = recommend.render_report(cfg, pend_items, [], 0, None, mobile=True)
+        assert "关注作者" in html_badge and "新作采样" in html_badge, \
+            "桌面版报告未渲染来源徽标"
+        assert "关注作者" in mhtml_badge and "新作采样" in mhtml_badge, \
+            "手机版报告未渲染来源徽标"
+        print(f"{PASS_MARK} 来源徽标：推荐流/关注作者/新作采样在电脑版与手机版报告都渲染")
         db.record_feedback(conn, 39001, "dislike")     # 处理过 → 退出补充
         pend_after = [i["novel_id"] for i in
                       recommend.pending_recommend_items(conn, model_t, [], {})]
         assert 39001 not in pend_after, "已反馈的作品不应再补充"
-        conn.execute("DELETE FROM scores WHERE novel_id IN (39001, 39002)")
-        conn.execute("DELETE FROM novels WHERE novel_id IN (39001, 39002)")
+        conn.execute("DELETE FROM scores WHERE novel_id IN (39001, 39002, 39003, 39004)")
+        conn.execute("DELETE FROM novels WHERE novel_id IN (39001, 39002, 39003, 39004)")
         conn.commit()
         print(f"{PASS_MARK} 推荐补充：已曝光未处理的推荐作品继续进报告，"
               "已处理/已屏蔽/本次已展示的不重复补")
@@ -1002,7 +1050,7 @@ def main():
         assert got == [{"id": 1}], f"bookmarks 去重/停滞保护失败: {got}"
         print(f"{PASS_MARK} bookmarks 翻页保护：去重 + 页数上限 + 停滞检测")
 
-        # ---- 3.47c 简单负样本：自动补充"过于频繁"的标签为检索词（不联网）----
+        # ---- 3.47c 新作/检索候选：自动补充"过于频繁"的标签为检索词（不联网）----
         # 语料 100 行（60 正 / 40 负，p0=0.6，中性带 [0.5,1.2]×p0 → 收藏率 [0.3,0.72]）：
         #   短篇 100/60（篇幅标记，现被 is_content_tag 排除）｜通用A/通用B 40/18（应入选）
         #   屏蔽名 20/8（中性带，验证屏蔽名显式排除）｜心头好 30/30（>上界，排除）
@@ -1067,7 +1115,7 @@ def main():
         assert _words([], 3) == ["通用A", "通用B", "屏蔽名"], \
             "无手写词时全部自动补充（合格标签不足 n_auto 时有多少给多少）"
         conn_e.close()
-        print(f"{PASS_MARK} 简单负样本：自动补充高频通用标签为检索词"
+        print(f"{PASS_MARK} 新作/检索候选：自动补充高频通用标签为检索词"
               "（中性带+支持度下限+确定性；心头好/讨厌词/徽章/屏蔽名均排除）")
 
         # ---- 3.48 稍后再看：web_client.marker_add 走网页版 rpc_marker.php（不联网）----
@@ -1480,9 +1528,12 @@ def main():
         feed_bb = [fake_novel(32001, ["校园", "R-18"], 201)]
         st_bb = recommend.main(cfg_boost, db_path=db_path, model_path=model_path,
                                feed=feed_bb, open_browser=False)
-        assert st_bb["blocked"] == 1 and st_bb["shown"] == 0, f"屏蔽未压过加权: {st_bb}"
+        # 未点击候选会持续补充进报告，shown 不再恒为 0；断言本批命中屏蔽的作品
+        # 既没被加权放进正文，也确实落在屏蔽明细里
+        assert st_bb["blocked"] == 1, f"屏蔽未压过加权: {st_bb}"
         report_bb = (tmp / "report.html").read_text(encoding="utf-8")
         assert "测试小说32001" not in report_bb.split("<details>")[0], "加权作品绕过了屏蔽"
+        assert "测试小说32001" in report_bb, "被屏蔽作品未进入屏蔽明细"
         print(f"{PASS_MARK} 屏蔽优先：同时命中屏蔽+高价值标签时仍被屏蔽")
 
         # ---- 3.6 自动调权（tune_boost）与 recommend 合并 ----
@@ -1601,15 +1652,25 @@ def main():
         lc.executescript(
             "CREATE TABLE novels (novel_id INTEGER PRIMARY KEY, title TEXT, tags TEXT, "
             "label INTEGER, label_source TEXT, first_seen TEXT);"
+            "CREATE TABLE impressions (novel_id INTEGER PRIMARY KEY, clicked_at TEXT);"
+            "INSERT INTO novels VALUES(51001, '', '[]', 0, 'recommended_unbookmarked', '2024-01-01');"
+            "INSERT INTO novels VALUES(51002, '', '[]', 0, 'recommended_unbookmarked', '2024-01-01');"
+            "INSERT INTO novels VALUES(51003, '', '[]', 0, 'follow_unbookmarked', '2024-01-01');"
+            "INSERT INTO impressions VALUES(51002, '2024-01-01T00:00:00');"
             "PRAGMA user_version=1;")
         lc.commit()
         lc.close()
         lc2 = db.connect(legacy)
         cols = {row["name"] for row in lc2.execute("PRAGMA table_info(novels)")}
         assert "run_id" in cols, f"迁移未补 run_id: {cols}"
-        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 5, "user_version 未升到 5"
+        legacy_labels = {r["novel_id"]: (r["label"], r["label_source"]) for r in
+                         lc2.execute("SELECT novel_id, label, label_source FROM novels")}
+        assert legacy_labels[51001] == (None, "recommended_recent") \
+            and legacy_labels[51002] == (0, "recommended_unbookmarked") \
+            and legacy_labels[51003] == (0, "follow_unbookmarked"), legacy_labels
+        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 6, "user_version 未升到 6"
         lc2.close()
-        print(f"{PASS_MARK} run_id：首次写入/更新不改写/recommend 链路带批次；旧库自动迁移到 v3")
+        print(f"{PASS_MARK} run_id 与 v6 迁移：只撤销无点击证据的历史推荐负例")
 
         # ---- 4. 去重：同一批 feed 再跑一次应零新增 ----
         stats2 = recommend.main(cfg, db_path=db_path, model_path=model_path,

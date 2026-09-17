@@ -17,12 +17,12 @@ record_feedback / age_unlabeled / age_impressions）。本文是这些代码行�
 | 1 | 弱正样本 | `explicit_mid`（😐 中评） | 0.4 |
 | -1 | 显式强负样本 | `explicit_dislike`（👎） | 1.5 |
 | -1 | 弱负样本 | `not_interested`（🚫） | 0.8 |
-| 0 | 可靠难负样本 | `follow_unbookmarked`（关注新作过窗未收藏） | 1.0 |
-| 0 | 简单负样本 | `new_unbookmarked`（全站新作/检索采样过窗） | 1.0 |
+| 0 | 可靠难负样本 | `follow_unbookmarked`（关注新作首次抓取后过窗未收藏） | 1.0 |
+| 0 | 带噪难负样本 | `new_unbookmarked`（新作/检索采样点击后过窗；历史行可保留） | 1.0 |
 | 0 | 可靠负样本 | `read_unbookmarked`（已读未收藏，Premium 阅读历史） | 0.7 |
-| 0 | 带噪难负样本 | `recommended_unbookmarked`（推荐流过窗未收藏） | 0.5 |
+| 0 | 带噪难负样本 | `recommended_unbookmarked`（推荐流点击后过窗未收藏） | 0.5 |
 | 0 | 最弱负样本 | `title_skipped`（插件曝光过窗未点开） | 0.3 |
-| NULL | 已曝光未标注 | `recommended_recent` / `follow_recent` / `new_recent`（老化窗口内）、`subscription`（订阅抓取） | 不参与训练 |
+| NULL | 待处理候选 | `recommended_recent` / `follow_recent` / `new_recent`（首次发现一律 NULL，等点击或首次抓取满窗）、`subscription`（订阅抓取） | 不参与训练 |
 
 ## 合并优先级（upsert_novel 的标签粘性）
 
@@ -40,12 +40,12 @@ record_feedback / age_unlabeled / age_impressions）。本文是这些代码行�
 
 ## 老化窗口规则
 
-- 三个窗口：`collect.feed_aging_days`（推荐流/全站新作，默认 7）、
-  `collect.follow_aging_days`（关注流，默认 7）、`collect.title_skip_aging_days`
-  （插件曝光，默认 3）
-- 窗口内未收藏 → 保持 NULL（`*_recent`）；过窗仍未收藏 → 转 0（`*_unbookmarked`），
-  转正在每次 collect_data.py / recommend.py 运行时自动完成
-- `create_date` 缺失的作品**视为已过窗**——否则会永久滞留 NULL
+- 三个窗口：`collect.feed_aging_days`（推荐流/全站新作的点击后窗口，默认 7）、
+  `collect.follow_aging_days`（关注流首次抓取后窗口，默认 7）、
+  `collect.title_skip_aging_days`（插件曝光，默认 3）
+- 首次抓取未收藏 → 保持 NULL（`*_recent`）；推荐/新作点击后过窗、关注首次抓取后过窗才转 0
+  （`*_unbookmarked`），转正在每次 collect_data.py / recommend.py 运行时自动完成
+- 推荐/新作的 `create_date` 不参与老化判定，缺失日期也不能绕过点击保护
 
 ## 已曝光 ≠ 已标注（解耦）
 

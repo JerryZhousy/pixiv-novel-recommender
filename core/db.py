@@ -2,8 +2,8 @@
 
 标签语义（PU 式：未收藏 ≠ 不喜欢）：
   1    = 正样本（收藏 / 报告里点 👍，可靠；一旦置 1 永久保留）
-  0    = 负样本（可靠来源：关注流过老化窗口仍未收藏 / 全站新作 / 已读未收藏；
-         推荐流未收藏属"难负但带噪"降权；标题跳过属弱负样本低权重）
+  0    = 负样本（关注流首次抓取后过窗未收藏 / 已读未收藏；推荐流与新作必须
+         点击后过窗；标题跳过属弱负样本低权重）
   -1   = 报告里点 👎（显式强负样本，训练权重最高）
   NULL = 已曝光但未标注（老化窗口内的 feed 新作 / 只有曝光记录的作品）
 """
@@ -89,6 +89,10 @@ def connect(db_path=None):
         _ensure_impression_time_columns(conn)
         conn.execute("PRAGMA user_version = 5")
         conn.commit()
+    if version < 6:
+        _restore_unclicked_recommended_negatives(conn)
+        conn.execute("PRAGMA user_version = 6")
+        conn.commit()
     return conn
 
 
@@ -117,6 +121,22 @@ def _ensure_impression_time_columns(conn):
         conn.execute("ALTER TABLE impressions ADD COLUMN clicked_at TEXT")
     if "shown_at" not in cols:
         conn.execute("ALTER TABLE impressions ADD COLUMN shown_at TEXT")
+
+
+def _restore_unclicked_recommended_negatives(conn):
+    """迁移 v6：撤销旧规则把首次抓到的老推荐直接标负的污染。
+
+    历史上没有点击证据的 recommended_unbookmarked 无法证明用户接触过作品，
+    恢复为待处理候选；有 clicked_at 的行保留，因为它们符合新规则。
+    """
+    conn.execute(
+        """UPDATE novels AS n SET label=NULL, label_source='recommended_recent'
+           WHERE n.label=0 AND n.label_source='recommended_unbookmarked'
+             AND NOT EXISTS (
+                 SELECT 1 FROM impressions i
+                 WHERE i.novel_id=n.novel_id AND i.clicked_at IS NOT NULL
+             )"""
+    )
 
 
 def _expand_tags(tags):
@@ -193,9 +213,9 @@ def upsert_novel(conn, n_api_obj, label, label_source, run_id=None):
     标签合并优先级：1（正样本）> -1（👎 显式负样本，粘性）> 窗口保护 > 0 > NULL。
     - 一旦 label=1 就永久保留，任何后续信号都不能降级；
     - 一旦 label=-1（👎）就粘性保留，只有 label=1 能覆盖；
-    - 老化窗口保护：处于 *_recent（NULL，"已曝光未标注"）的作品，
-      弱负样本来源（new_unbookmarked 等未经曝光确认的信号）不能把它转负，
-      否则"还没来得及看"会通过其他通道重新混进来。强信号
+    - 老化窗口保护：处于 *_recent（NULL，"待处理候选"）的作品，未经曝光确认的
+      弱负样本来源（label_source 不在 STRONG_NEGATIVE_SOURCES 里）不能把它转负，
+      否则"还没来得及看"会经由其它通道重新混进来。强信号
       （read_unbookmarked，用户真的打开过）可以越过窗口。
 
     返回 {"inserted": bool, "label": 最终label}。
@@ -311,43 +331,47 @@ def cached_candidate_ids(conn, ids):
 
 # ---------- 标注规则（采集与推荐两侧共用） ----------
 # 已收藏 = 正样本（可靠）；
-# feed 未收藏 = 「已曝光但未标注」：老化窗口内只记元数据（NULL），
-#   超窗仍未收藏才转负，训练时再按 label_source 降权（见 sample_weights）；
-# 全站新作（novel_new）= 简单负样本：不经曝光、直接标负。
+# 推荐/新作/关注未收藏 = 「待处理候选」（NULL）。推荐和新作必须点击后才老化；
+# 关注从本地首次抓取起算老化。三者都不能按首次抓到时的 create_date 直接标负。
 
 # 能越过老化窗口的强负向信号（用户真实接触过该作品）：
 STRONG_NEGATIVE_SOURCES = {"read_unbookmarked", "explicit_dislike"}
 
 
-def _aged(create_date, aging_days):
-    """作品是否已过老化窗口。缺失日期视为已过窗——否则这类作品会永久滞留 NULL。"""
-    if not create_date:
+def _aged(since, aging_days):
+    """自 `since` 起算是否已满老化窗口（关注=first_seen，推荐/新作=clicked_at）。
+
+    缺失时间视为已过窗——否则这类作品会永久滞留 NULL。
+    """
+    if not since:
         return True
-    return features.days_since_publish(create_date) >= aging_days
+    return features.days_since_publish(since) >= aging_days
 
 
 def classify_feed_item(n, aging_days, channel):
-    """feed 作品 → (label, label_source)。channel: 'recommended' 或 'follow'。"""
+    """候选作品 → (label, label_source)，首次发现的未收藏作品一律保持 NULL。
+
+    ``aging_days`` 保留在接口中，供调用方沿用原有配置；实际老化统一由
+    ``age_unlabeled`` 按点击时间或 first_seen 处理，避免旧作品首次抓到即被误标。
+    """
     if n.get("is_bookmarked"):
         return 1, ("follow_bookmark" if channel == "follow" else "bookmark_feed")
-    if _aged(n.get("create_date"), aging_days):
-        return 0, f"{channel}_unbookmarked"
     return None, f"{channel}_recent"
 
 
 # 这些来源的"未收藏"只在**点开链接去读过**（或打过分）之后才算数：
 # 推荐流每次抓几百部、报告只展示 top_n 部，若"抓取/展示即曝光"，你根本没看的
 # 作品会被静默判成"看过但没收藏"——标签是假的，你也永远没机会处理。
-_AGING_NEEDS_CLICKED = frozenset({"recommended_recent"})
+_AGING_NEEDS_CLICKED = frozenset({"recommended_recent", "new_recent"})
 
 
 def age_unlabeled(conn, rules):
     """把超过老化窗口仍未标注的作品转正为负样本。
 
     rules: {label_source: 天数}，如 {"follow_recent": 7, "recommended_recent": 7}。
-    推荐流来源（_AGING_NEEDS_CLICKED）额外要求"点开链接读过"（impressions.clicked_at
-    非空，由报告页点击上报写入），并从点击时间起算；采集类来源（follow/new）按
-    PU 采样设计仍以抓取为准。返回转正数量。
+    推荐流和新作来源（_AGING_NEEDS_CLICKED）要求"点开链接读过"（impressions.clicked_at
+    非空，由报告页点击上报写入），并从点击时间起算；关注来源从本地 first_seen
+    起算，使补抓到的旧作仍有完整观察窗口。返回转正数量。
     """
     aged = 0
     for src, days in rules.items():
@@ -362,8 +386,10 @@ def age_unlabeled(conn, rules):
                 (src,),
             ).fetchall()
         else:
+            # 关注流从**本地首次抓取时间**起算（不是发布日期）：补抓到的旧作
+            # 若按 create_date 计，会在入库那一刻就"过窗"被直接判负
             rows = conn.execute(
-                "SELECT novel_id, create_date AS since FROM novels "
+                "SELECT novel_id, first_seen AS since FROM novels "
                 "WHERE label IS NULL AND label_source = ?",
                 (src,),
             ).fetchall()

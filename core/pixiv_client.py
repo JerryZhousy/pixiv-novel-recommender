@@ -151,7 +151,7 @@ class PixivClient:
                                           channel="follow")
 
     def new_novels(self, max_pages=10):
-        """迭代全站最新小说（novel_new）——简单负样本来源（偏新，注意时间混淆）。
+        """迭代全站最新小说（novel_new）——新作候选来源（偏新，注意时间混淆）。
 
         novel_new 不带 next_url，靠 max_novel_id 游标翻页，故传入 cursor。
         """
@@ -163,7 +163,7 @@ class PixivClient:
                       start_date=None, end_date=None):
         """按词搜索小说。
 
-        sort=date_asc 可取到老作品（简单负样本的跨时间采样）；
+        sort=date_asc 可取到老作品（新作候选的跨时间采样）；
         search_target="exact_match_for_tags" + 日期窗用于订阅标签的增量抓取。
         注意：word/sort/日期等只通过 fixed 传入，不能在 call 里再绑定一次，
         否则会与 _iter_novel_pages 展开的 fixed 参数重复而抛 TypeError。
