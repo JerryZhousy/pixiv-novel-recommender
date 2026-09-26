@@ -53,6 +53,9 @@ collect:
   easy_negative_auto_min_lift: 0.5
   # 语言过滤：抓取通道只保留中文作品（收藏永远不会被过滤）
   only_chinese: true
+  # 字数过滤：抓取通道只保留字数 ≥ 该值的作品（Pixiv 页面的「字数」），
+  # 短篇不入库；收藏不受影响；字数缺失时不误杀；0 = 关闭
+  min_text_length: 1500
 
 
 # ============ 训练（train.py）============

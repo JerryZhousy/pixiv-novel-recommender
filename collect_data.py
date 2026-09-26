@@ -232,7 +232,7 @@ def main(cfg=None, db_path=None):
     # ---- 负样本④：已读未收藏（网页版阅读历史，Premium 功能，需 PHPSESSID）----
     web_cfg = cfg.get("web") or {}
     if web_cfg.get("phpsessid"):
-        from core.langfilter import chinese_only
+        from core.langfilter import filter_feed
         from core.web_client import fetch_read_history
         print("[负样本④] 拉取网页版阅读历史（已读未收藏 = 可靠负样本）…")
         read_n = 0
@@ -242,8 +242,12 @@ def main(cfg=None, db_path=None):
             max_pages=int(web_cfg.get("history_max_pages", 5)),
             delay=(float(cfg.get("request_delay_min", 1.0)),
                    float(cfg.get("request_delay_max", 2.0))))
-        if ccfg.get("only_chinese", True):
-            hist_iter = chinese_only(hist_iter, run_id=run_id)  # 已收藏的不受语言过滤影响
+        # 已收藏的不受过滤影响（语言/字数）；两项过滤独立，关掉中文过滤后
+        # 字数过滤仍然生效
+        hist_iter = filter_feed(
+            hist_iter, run_id=run_id,
+            only_chinese=bool(ccfg.get("only_chinese", True)),
+            min_text_length=int(ccfg.get("min_text_length") or 0))
         for n in hist_iter:
             label = 1 if n.get("is_bookmarked") else 0
             res = db.upsert_novel(conn, n, label=label,

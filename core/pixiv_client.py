@@ -1,12 +1,13 @@
 """Pixiv App API 客户端封装：登录、限速、书签/推荐流迭代器。
 
-抓取通道（推荐流/关注流/全站新作/搜索）默认只保留中文作品
-（collect.only_chinese，判定规则见 langfilter.py）；收藏通道不过滤。
+抓取通道（推荐流/关注流/全站新作/搜索）默认只保留中文作品（collect.only_chinese）
+且不低于最低字数（collect.min_text_length），判定规则见 langfilter.py；
+收藏通道（bookmarks）不过滤。
 """
 import random
 import time
 
-from .langfilter import SKIP_FILENAME, keep_novel, record_skipped
+from .langfilter import SKIP_FILENAME, is_chinese, keep_novel, record_skipped
 from pixivpy3 import AppPixivAPI
 
 
@@ -39,6 +40,9 @@ class PixivClient:
         # 中文过滤开关（collect.only_chinese，默认开）：抓取通道只保留中文，
         # 收藏（bookmarks）不过滤——收藏是用户自己的显式正样本，语言无关
         self.only_chinese = bool((cfg.get("collect") or {}).get("only_chinese", True))
+        # 最低字数（collect.min_text_length）：抓取通道丢弃低于阈值的短篇，
+        # 收藏不过滤；与 only_chinese 相互独立，0 = 关闭
+        self.min_text_length = int((cfg.get("collect") or {}).get("min_text_length") or 0)
 
     def login(self):
         if not self.refresh_token:
@@ -78,7 +82,7 @@ class PixivClient:
             max_pages, fixed={"user_id": user_id, "restrict": restrict})
 
     def _iter_novel_pages(self, call, max_pages, fixed=None, cursor=None,
-                          lang_filter=False, channel=""):
+                          lang_filter=False, channel="", min_length=0):
         """通用分页迭代：去重、限速，三种翻页方式按优先级兜底。
 
         1. 响应里的 next_url（多数接口）；
@@ -88,13 +92,17 @@ class PixivClient:
 
         fixed 中的参数优先于翻页参数（用于固定 word/sort 等检索条件）。
         cursor: callable(list[novel]) -> dict | None
-        lang_filter: 丢弃非中文作品。过滤放在 fresh 计数之后——整页日文也算
-        "有新内容"，不会被误判为停滞而提前终止翻页、漏掉更深处的中文作品。
+        lang_filter: 丢弃非中文作品（only_chinese）。与字数过滤（min_length）
+        相互独立，任一开启即逐条判定（已收藏作品无条件保留）。过滤放在 fresh
+        计数之后——整页不合格也算"有新内容"，不会被误判为停滞而提前终止翻页、
+        漏掉更深处的合格作品。
+        min_length: 丢弃字数低于该值的短篇（collect.min_text_length）。
         channel: 仅用于跳过明细（skipped_lang.json）标注来源通道。
         """
         fixed = dict(fixed or {})
         seen, stale, next_qs = set(), 0, None
         skipped_lang = 0
+        skipped_len = 0
         for _ in range(max_pages):
             try:
                 kwargs = {**(next_qs or {}), **fixed}
@@ -113,9 +121,14 @@ class PixivClient:
                     continue
                 seen.add(nid)
                 fresh += 1
-                if lang_filter and not keep_novel(n):
-                    skipped_lang += 1
-                    record_skipped(n, channel=channel, run_id=self.run_id)
+                if (lang_filter or min_length) and not keep_novel(
+                        n, only_chinese=lang_filter, min_text_length=min_length):
+                    if lang_filter and not is_chinese(n):
+                        skipped_lang += 1
+                    else:
+                        skipped_len += 1
+                    record_skipped(n, channel=channel, run_id=self.run_id,
+                                   only_chinese=lang_filter, min_text_length=min_length)
                     continue
                 yield n
             self._wait()
@@ -137,18 +150,23 @@ class PixivClient:
         if skipped_lang:
             print(f"[语言过滤] 本次跳过 {skipped_lang} 部非中文作品（collect.only_chinese），"
                   f"明细见 data/{SKIP_FILENAME}")
+        if skipped_len:
+            print(f"[字数过滤] 本次跳过 {skipped_len} 部不足 {min_length} 字的作品"
+                  f"（collect.min_text_length），明细见 data/{SKIP_FILENAME}")
 
     def recommended(self, max_pages=100):
-        """迭代个性化推荐流小说（中文过滤，已收藏的保留）。"""
+        """迭代个性化推荐流小说（中文+字数过滤，已收藏的保留）。"""
         yield from self._iter_novel_pages(self.api.novel_recommended, max_pages,
                                           lang_filter=self.only_chinese,
-                                          channel="recommended")
+                                          channel="recommended",
+                                          min_length=self.min_text_length)
 
     def following_novels(self, max_pages=20):
         """迭代关注作者的新小说（novel_follow）。"""
         yield from self._iter_novel_pages(self.api.novel_follow, max_pages,
                                           lang_filter=self.only_chinese,
-                                          channel="follow")
+                                          channel="follow",
+                                          min_length=self.min_text_length)
 
     def new_novels(self, max_pages=10):
         """迭代全站最新小说（novel_new）——新作候选来源（偏新，注意时间混淆）。
@@ -157,7 +175,8 @@ class PixivClient:
         """
         yield from self._iter_novel_pages(
             self.api.novel_new, max_pages, cursor=_min_id_cursor,
-            lang_filter=self.only_chinese, channel="new")
+            lang_filter=self.only_chinese, channel="new",
+            min_length=self.min_text_length)
 
     def search_novels(self, word, max_pages=3, sort="date_asc", search_target=None,
                       start_date=None, end_date=None):
@@ -177,4 +196,5 @@ class PixivClient:
             fixed["end_date"] = end_date
         yield from self._iter_novel_pages(
             self.api.search_novel, max_pages, fixed=fixed,
-            lang_filter=self.only_chinese, channel="search")
+            lang_filter=self.only_chinese, channel="search",
+            min_length=self.min_text_length)

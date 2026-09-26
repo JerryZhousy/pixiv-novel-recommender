@@ -20,7 +20,7 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 | `core/settings.py` | 配置默认值 + 路径 | 新配置键必须加进 `DEFAULTS`（用户 yaml 缺键时靠它补齐） |
 | `core/db.py` | SQLite + **全部标签语义** | upsert/反馈/权重/老化的粘性规则都在这，改动要过测试 |
 | `core/features.py` | 特征管道、拼串标签拆分（/ 与 #）、两塔 scorer | 评分特征已**移除发布距今**（防时间混淆），不要加回来 |
-| `core/langfilter.py` | 中文语言过滤（平假名占比判定） | 只用于抓取通道，**收藏永不过滤**；标题/简介判不准时不看标签（会误杀中文作品） |
+| `core/langfilter.py` | 抓取准入过滤：中文语言（平假名占比判定）+ 最低字数（collect.min_text_length） | 只用于抓取通道，**收藏永不过滤**；标题/简介判不准时不看标签（会误杀中文作品）；字数未知（缺失/0）不误杀 |
 | `core/blocklist.py` | 报告页「🏷」点选的补充屏蔽标签（data/blocked_tags.yaml） | 与 config.blocked_tags 在 `recommend.resolve_blocked_tags` 合并 |
 | `core/pixiv_client.py` | App API 封装、限速、分页迭代器 | 三个通道的翻页方式不同（next_url/游标/停滞兜底） |
 | `core/web_client.py` | 网页 ajax（PHPSESSID 阅读历史） | 解析尽量宽容，历史格式未公开 |
@@ -110,7 +110,7 @@ python tests_smoke.py
 - 惯例：用 `fake_novel()` 造作品、临时目录建库建模型、每段行为一个小节并打印
   `✅ 说明`；新增行为必须配测试小节，标签粘性/权重类的改动尤其要
   （现成断言可参考「标签粘性」「PU 式样本权重」「四档严重度」等小节）。
-- 网络相关逻辑（翻页、语言过滤）也有离线测试段（mock 迭代器），照抄现有模式。
+- 网络相关逻辑（翻页、语言/字数过滤）也有离线测试段（mock 迭代器），照抄现有模式。
 
 ## Git 提交纪律
 

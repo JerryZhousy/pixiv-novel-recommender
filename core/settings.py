@@ -41,6 +41,9 @@ DEFAULTS = {
         # 中文过滤：抓取通道（推荐流/关注流/全站新作/搜索/阅读历史）只保留中文，
         # 收藏不受影响；false 关闭
         "only_chinese": True,
+        # 字数过滤：抓取通道只保留字数 ≥ 该值的作品（即 Pixiv 页面的「字数」，
+        # text_length），短篇不入库；收藏不受影响；字数缺失时不误杀；0 = 关闭
+        "min_text_length": 1500,
     },
     "train": {
         "model": "two_tower",

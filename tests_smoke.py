@@ -1281,7 +1281,7 @@ def main():
         print(f"{PASS_MARK} 客户端语言过滤：推荐流只留中文（已收藏除外），整页日文不中断翻页")
 
         # ---- 3.47c 语言过滤跳过明细落盘（人工复核误判用）----
-        from core.langfilter import chinese_only
+        from core.langfilter import filter_feed
         skip_path = tmp / "skipped_lang.json"
         assert skip_path.exists(), "语言过滤跳过明细文件未生成"
         works = json.loads(skip_path.read_text(encoding="utf-8"))["works"]
@@ -1296,8 +1296,8 @@ def main():
         hist_feed = [{"id": 61002, "title": "ようこそ", "caption": "日本語の小説です。"},
                      {"id": 63001, "title": "テスト", "caption": "日本語の作品です。",
                       "user": {"id": 7, "name": "作者"}}]
-        assert list(chinese_only(iter(hist_feed), channel="history", run_id="R1")) == [], \
-            "chinese_only 应滤掉日文作品并记明细"
+        assert list(filter_feed(iter(hist_feed), channel="history", run_id="R1")) == [], \
+            "filter_feed 应滤掉日文作品并记明细"
         works2 = json.loads(skip_path.read_text(encoding="utf-8"))["works"]
         by_id2 = {w["novel_id"]: w for w in works2}
         assert sorted(by_id2) == [61002, 61003, 62001, 63001], \
@@ -1310,6 +1310,68 @@ def main():
             f"新条目字段不完整: {by_id2[63001]}"
         print(f"{PASS_MARK} 语言过滤跳过明细：落盘 data/skipped_lang.json"
               "（标题/依据/链接/通道/批次，跨通道去重合并）")
+
+        # ---- 3.47d 字数过滤：低于 collect.min_text_length 的短篇不入库 ----
+        from core.langfilter import skip_reason
+        assert keep_novel({"title": "中文短篇", "caption": "简介", "text_length": 1499,
+                           "is_bookmarked": True}, min_text_length=1500), \
+            "已收藏短篇无条件保留（收藏语义优先于字数过滤）"
+        assert not keep_novel({"title": "中文短篇", "caption": "简介", "text_length": 1499},
+                              min_text_length=1500), "不足 1500 字应被过滤"
+        assert keep_novel({"title": "中文作品", "caption": "简介", "text_length": 1500},
+                          min_text_length=1500), "恰好 1500 字应保留（少于才过滤）"
+        assert keep_novel({"title": "中文作品", "caption": "简介"}, min_text_length=1500), \
+            "字数未知（字段缺失/0）不误杀"
+        assert skip_reason({"title": "中文短篇", "caption": "简介", "text_length": 800},
+                           only_chinese=False, min_text_length=1500) == "字数 800 < 1500", \
+            "字数丢弃依据复算错误"
+        assert keep_novel({"title": "ようこそ", "caption": "日本語の小説です。",
+                           "text_length": 3000}, only_chinese=False,
+                          min_text_length=1500), \
+            "关闭语言过滤后日文长篇应保留（两项过滤相互独立）"
+        assert not keep_novel({"title": "ようこそ", "caption": "日本語の小説です。",
+                               "text_length": 800}, only_chinese=False,
+                              min_text_length=1500), \
+            "关闭语言过滤后日文短篇仍应因字数被过滤"
+
+        c_len = PixivClient({"proxy": "", "request_delay_min": 0, "request_delay_max": 0,
+                             "collect": {"min_text_length": 1500}})
+        len_feed = [
+            {"id": 64001, "title": "中文长篇", "caption": "简介", "text_length": 5000},
+            {"id": 64002, "title": "中文短篇", "caption": "简介", "text_length": 800},
+            {"id": 64003, "title": "中文短收藏", "caption": "简介", "text_length": 500,
+             "is_bookmarked": True},
+            {"id": 64004, "title": "ようこそ", "caption": "日本語の小説です。",
+             "text_length": 800},
+        ]
+
+        def fake_rec_len(**kw):
+            class R:
+                novels = len_feed
+                next_url = None
+            return R()
+
+        c_len.api.novel_recommended = fake_rec_len
+        got_len = [int(n["id"]) for n in c_len.recommended(max_pages=1)]
+        assert got_len == [64001, 64003], \
+            f"推荐流字数过滤错误（应只留达标作品+已收藏短篇）: {got_len}"
+        c_len2 = PixivClient({"proxy": "", "request_delay_min": 0, "request_delay_max": 0,
+                              "collect": {"only_chinese": False,
+                                          "min_text_length": 1500}})
+        c_len2.api.novel_recommended = fake_rec_len
+        assert [int(n["id"]) for n in c_len2.recommended(max_pages=1)] == [64001, 64003], \
+            "关闭语言过滤后 800 字日文短篇仍应因字数被过滤"
+
+        got_ff = list(filter_feed(iter([dict(len_feed[1]), dict(len_feed[0])]),
+                                  channel="history", run_id="R2",
+                                  min_text_length=1500))
+        assert [n["id"] for n in got_ff] == [64001], \
+            "filter_feed 应滤掉不足字数的阅读历史作品并记明细"
+        w_len = next(w for w in json.loads(
+            skip_path.read_text(encoding="utf-8"))["works"] if w["novel_id"] == 64002)
+        assert "字数" in w_len["reason"] and "history" in w_len["channels"], \
+            f"字数过滤明细应含字数依据与来源通道: {w_len}"
+        print(f"{PASS_MARK} 字数过滤：短篇不入库（收藏/未知字数保留，独立于语言过滤，明细含字数依据）")
 
         # ---- 3.48 recommend 交互模式应启动反馈服务器（回归：feed 重赋值后仍能识别交互）----
         import webbrowser
