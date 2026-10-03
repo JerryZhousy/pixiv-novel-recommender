@@ -25,11 +25,19 @@
 
 ## 配置
 
+- **登录密码**：点工具栏图标，在弹窗里填入打分页面的登录密码——即
+  `config.yaml` 的 `output.password`（留空时见服务器启动横幅打印的密码，或
+  `data/password` 文件的内容；固定不变，填一次即可）。密码保存在本机插件的
+  `chrome.storage.local` 里，不写进源码，改动即时生效，无需重载插件
 - **端口**：与 `config.yaml` 的 `output.serve_port` 保持一致（默认 8765）；改了端口需
-  同步修改 `content.js` 顶部的 `ENDPOINT` 并重新加载插件
-- **登录密码**：服务器用密码登录鉴权，插件需在 `content.js` 顶部的 `PASSWORD` 填入
-  打分页面的登录密码——即 `config.yaml` 的 `output.password`（留空时见服务器启动横幅
-  打印的密码，或 `data/password` 文件的内容；固定不变，填一次即可）
+  同步修改 `background.js` 顶部的 `ENDPOINT` 并重新加载插件
+
+## 上报链路
+
+内容脚本只负责判定"看到了哪些作品"，实际的网络上报由 `background.js`
+（MV3 service worker）代理：内容脚本的 fetch 受页面 CORS 与私有网络访问
+（PNA）限制，`https` 页面直连 `http://127.0.0.1` 可能被 Chrome 拦截；
+service worker 拥有 `host_permissions`，可稳定直连本地服务器。
 
 ## 注意
 

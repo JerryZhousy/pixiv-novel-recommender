@@ -9,6 +9,8 @@
   .state{font-weight:700}
   .state.on{color:#1a8837}
   .state.off{color:#c0392b}
+  #password{width:100%;box-sizing:border-box;font-size:12px;padding:6px 8px;
+            border:1px solid #d8dde5;border-radius:6px;margin-top:4px}
   .hint{color:#888;font-size:11px;line-height:1.5;margin-top:10px}
   a{color:#1a73e8;text-decoration:none}
 </style>
@@ -22,11 +24,17 @@
       <span class="state off" id="state">关闭</span>
     </label>
   </div>
+  <div style="margin-top:10px">
+    <label for="password">服务器登录密码</label>
+    <input type="password" id="password" autocomplete="off"
+           placeholder="启动横幅 / data/password">
+  </div>
   <div class="hint">
     默认关闭以避免误采集。开启后，pixiv 页面上看到过的小说会被记录；
     "看到后一直没点开"的会成为弱负样本（collect_data.py 自动转换）。<br>
-    需要本地服务器（python server.py / recommend.py）正在运行，并在 content.js
-    顶部填入登录密码（config.yaml 的 output.password，或启动横幅打印的密码）。
+    需要本地服务器（python server.py / recommend.py）正在运行，并在上方填入
+    登录密码（config.yaml 的 output.password，留空时是启动横幅打印的密码）。
+    密码保存在本机插件存储里，改动即时生效，无需重载插件。
   </div>
   <script src="popup.js"></script>
 </body>

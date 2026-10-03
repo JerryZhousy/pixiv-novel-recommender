@@ -21,11 +21,9 @@
  *  - 你之后点开、收藏或打分的作品会被更强的信号覆盖，不会被这个弱信号冤枉。
  */
 
-// 与 config.yaml 的 output.serve_port 一致；PASSWORD 与登录密码一致
-//（config.yaml 的 output.password，或留空时自动生成的 data/password；
-// 改动后需在 chrome://extensions 重新加载插件）
-const ENDPOINT = "http://127.0.0.1:8765/api/impression";
-const PASSWORD = "";
+// 上报统一由 background.js（service worker）代理：内容脚本直连本地服务器的
+// fetch 受页面 CORS 与私有网络访问（PNA）限制，见 background.js 顶部说明。
+// 登录密码在插件弹窗里填写（存 chrome.storage.local），不再写进源码。
 const SEND_INTERVAL_MS = 30_000;
 
 const NOVEL_LINK_RE = /\/novel\/show\.php\?id=(\d+)/;
@@ -66,35 +64,45 @@ function scanLinks(root) {
   forEachLink(root || document, watchLink);
 }
 
-let warnedToken = false;
+let warnedNoPassword = false;
+let warnedRejected = false;
 
 function send() {
   if (!enabled || pending.size === 0) return;
-  if (!PASSWORD) {
-    if (!warnedToken) {
-      warnedToken = true;
-      console.warn("[小说口味采集器] 未配置 PASSWORD：请在 content.js 顶部的 PASSWORD 填入 " +
-        "登录密码（config.yaml 的 output.password，或 data/password 的内容），" +
-        "并在 chrome://extensions 重新加载插件。上报已暂停。");
-    }
-    return; // 不发送也不清空，配置好 PASSWORD 后自动继续
-  }
   const ids = Array.from(pending);
   pending.clear();
-  fetch(ENDPOINT, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ids, password: PASSWORD }),
-  }).then((r) => {
-    if (r.status === 403 && !warnedToken) {
-      warnedToken = true;
-      console.warn("[小说口味采集器] 上报被拒绝（403）：PASSWORD 与服务器登录密码不一致，" +
-        "请更新 content.js 的 PASSWORD 并重新加载插件。");
-    }
-  }).catch(() => {
-    // 本地服务器没开：放回去，下个周期重试
-    ids.forEach((id) => pending.add(id));
-  });
+  chrome.runtime.sendMessage({ type: "impressions", ids })
+    .then((resp) => {
+      resp = resp || {};
+      if (resp.ok) return;
+      if (resp.reason === "no_password") {
+        // 未配置密码：记录扣住不发（等同旧行为），填好密码后随下个周期自动上报
+        if (!warnedNoPassword) {
+          warnedNoPassword = true;
+          console.warn("[小说口味采集器] 未配置登录密码：请点插件图标，在弹窗里填入" +
+            "服务器登录密码（config.yaml 的 output.password，或 data/password 的内容）。" +
+            "已记录的曝光会保留，配置后自动上报。");
+        }
+        ids.forEach((id) => pending.add(id));
+        return;
+      }
+      if (resp.status === 403) {
+        // 密码不对：重试无意义且会无限循环，丢弃这批并提示
+        if (!warnedRejected) {
+          warnedRejected = true;
+          console.warn("[小说口味采集器] 上报被拒绝（403）：弹窗里填的密码与服务器登录" +
+            "密码不一致，请在弹窗中更新密码。");
+        }
+        return;
+      }
+      // 服务器临时错误（5xx 等）或 background 不在场（扩展刚重载）：放回，下个周期重试。
+      // 不能像旧版那样把失败当成功丢弃——那会在服务器出错时静默丢掉整批曝光记录
+      ids.forEach((id) => pending.add(id));
+    })
+    .catch(() => {
+      // 消息通道失败（如扩展重载后旧页面还在）：放回，下个周期重试
+      ids.forEach((id) => pending.add(id));
+    });
 }
 
 function start() {
