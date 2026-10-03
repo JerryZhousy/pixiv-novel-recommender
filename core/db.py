@@ -294,7 +294,7 @@ def record_score(conn, novel_id, score, blocked_by):
         "VALUES(?,?,?,?,?)",
         (
             int(novel_id), float(score), 1 if blocked_by else 0,
-            json.dumps(list(blocked_by), ensure_ascii=False), now_iso(),
+            json.dumps(list(blocked_by or []), ensure_ascii=False), now_iso(),
         ),
     )
 
@@ -521,16 +521,29 @@ def record_feedback_batch(conn, novel_ids, verdict):
     return n
 
 
-def tags_of(conn, novel_ids):
-    """取一批作品的标签并集（用于"屏蔽选中作品的标签"）。"""
-    out = set()
-    for nid in novel_ids:
+def _valid_ids(novel_ids):
+    """清洗 id 列表：转 int、丢弃非法值并去重（保序）。"""
+    out = []
+    for nid in novel_ids or []:
         try:
             nid = int(nid)
         except (TypeError, ValueError):
             continue
-        r = conn.execute("SELECT tags FROM novels WHERE novel_id=?", (nid,)).fetchone()
-        if r and r["tags"]:
+        if nid not in out:
+            out.append(nid)
+    return out
+
+
+def tags_of(conn, novel_ids):
+    """取一批作品的标签并集（用于"屏蔽选中作品的标签"）。"""
+    out = set()
+    ids = _valid_ids(novel_ids)
+    for i in range(0, len(ids), 900):  # SQLite 变量数有上限，分批查询
+        chunk = ids[i:i + 900]
+        q = "SELECT tags FROM novels WHERE novel_id IN (%s)" % ",".join("?" * len(chunk))
+        for r in conn.execute(q, chunk):
+            if not r["tags"]:
+                continue
             try:
                 out.update(json.loads(r["tags"]))
             except (ValueError, TypeError):
@@ -540,28 +553,23 @@ def tags_of(conn, novel_ids):
 
 def record_impressions(conn, novel_ids):
     """记录"推荐里看到过"（浏览器插件上报）。返回新记录数。"""
+    ids = _valid_ids(novel_ids)
+    if not ids:
+        return 0
     now = now_iso()
-    new = 0
-    for nid in novel_ids:
-        try:
-            nid = int(nid)
-        except (TypeError, ValueError):
-            continue
-        exists = conn.execute("SELECT 1 FROM impressions WHERE novel_id=?", (nid,)).fetchone()
-        if exists:
-            conn.execute(
-                "UPDATE impressions SET last_seen=?, times=times+1 WHERE novel_id=?",
-                (now, nid),
-            )
-        else:
-            conn.execute(
-                "INSERT INTO impressions(novel_id, first_seen, last_seen, times) "
-                "VALUES(?,?,?,1)",
-                (nid, now, now),
-            )
-            new += 1
+    existing = set()
+    for i in range(0, len(ids), 900):  # 先查存量算"新记录"数，再整批 upsert
+        chunk = ids[i:i + 900]
+        q = "SELECT novel_id FROM impressions WHERE novel_id IN (%s)" % ",".join("?" * len(chunk))
+        existing.update(r["novel_id"] for r in conn.execute(q, chunk))
+    conn.executemany(
+        "INSERT INTO impressions(novel_id, first_seen, last_seen, times) "
+        "VALUES(?,?,?,1) "
+        "ON CONFLICT(novel_id) DO UPDATE SET last_seen=excluded.last_seen, times=times+1",
+        [(nid, now, now) for nid in ids],
+    )
     conn.commit()
-    return new
+    return len(ids) - len(existing)
 
 
 def age_impressions(conn, aging_days):
@@ -621,21 +629,17 @@ def record_shown(conn, novel_ids):
     与 record_impressions（插件上报"看到过"）分开：展示不等于用户看过，
     所以不写 first_seen/times（那会触发 title_skipped 老化），只更新 shown_at。
     """
+    ids = _valid_ids(novel_ids)
+    if not ids:
+        return 0
     now = now_iso()
-    n = 0
-    for nid in novel_ids or []:
-        try:
-            nid = int(nid)
-        except (TypeError, ValueError):
-            continue
-        conn.execute(
-            "INSERT INTO impressions(novel_id, shown_at) VALUES(?,?) "
-            "ON CONFLICT(novel_id) DO UPDATE SET shown_at=excluded.shown_at",
-            (nid, now),
-        )
-        n += 1
+    conn.executemany(
+        "INSERT INTO impressions(novel_id, shown_at) VALUES(?,?) "
+        "ON CONFLICT(novel_id) DO UPDATE SET shown_at=excluded.shown_at",
+        [(nid, now) for nid in ids],
+    )
     conn.commit()
-    return n
+    return len(ids)
 
 
 def get_tag_last_crawl(conn, tag):

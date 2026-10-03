@@ -493,6 +493,32 @@ def main():
         print(f"{PASS_MARK} 报告点击：点开链接读过→clicked_unbookmarked（权重 0.7，"
               "强于仅曝光的 title_skipped），不依赖 Premium 阅读历史")
 
+        # ---- 批量登记与防御（独立小库，避免给后面的推荐候选池塞入意外作品）----
+        conn_b = db.connect(tmp / "batch.db")
+        try:
+            db.record_score(conn_b, 1, 0.4, None)
+            row_ns = conn_b.execute(
+                "SELECT score, blocked, blocked_by FROM scores WHERE novel_id=1").fetchone()
+            assert row_ns and row_ns["blocked"] == 0 and row_ns["blocked_by"] == "[]", \
+                f"blocked_by=None 应按未屏蔽入库而不是崩溃: {dict(row_ns) if row_ns else None}"
+            db.upsert_novel(conn_b, fake_novel(11, ["奇幻"], 101), label=None,
+                            label_source="recommended_recent")
+            db.upsert_novel(conn_b, fake_novel(12, ["校园"], 102), label=None,
+                            label_source="recommended_recent")
+            n_new = db.record_impressions(conn_b, [11, "11", 12, "非法id"])
+            assert n_new == 2, f"批量曝光新记录数应为 2（重复 id 去重、非法值跳过）: {n_new}"
+            assert db.record_impressions(conn_b, [11, 12]) == 0, "重复上报不应计为新记录"
+            times_b = {r["novel_id"]: r["times"] for r in conn_b.execute(
+                "SELECT novel_id, times FROM impressions WHERE novel_id IN (11, 12)")}
+            assert times_b == {11: 2, 12: 2}, f"重复曝光 times 应累加: {times_b}"
+            assert db.record_shown(conn_b, [11, 12, "x"]) == 2, "展示登记应跳过非法 id"
+            tags_b = db.tags_of(conn_b, [11, 12, 99999999])
+            assert tags_b == {"奇幻", "校园"}, f"标签并集错误: {tags_b}"
+        finally:
+            conn_b.close()
+        print(f"{PASS_MARK} 批量曝光/展示/标签并集一次落库"
+              "（重复 id 去重、非法值跳过、blocked_by=None 防御）")
+
         import http.client
         import server as srv
         import threading
