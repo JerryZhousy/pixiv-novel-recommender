@@ -83,6 +83,11 @@ def _marker_novel(novel_id):
     return res
 
 
+# 请求体上限：接口的合法负载（批量打分/曝光的 id 列表）远小于此；
+# 不设上限时，局域网内任意设备发一个超大 Content-Length 就能把进程内存吃满
+MAX_BODY = 1_048_576
+
+
 def _load_password():
     """返回登录密码：优先 config.yaml 的 output.password；留空则读取/生成 data/password。
 
@@ -327,10 +332,27 @@ def make_server(port=None, db_path=None, report_path=None):
             self._headers(code, "text/html; charset=utf-8", length=len(body))
             self.wfile.write(body)
 
+        def _read_body(self):
+            """读请求体；超过 MAX_BODY 回 413 并断开（不读不排空超大 body）。
+
+            返回 None 表示已应答 413，调用方直接 return。断开是必须的：
+            keep-alive 下未读的残余字节会被当成下一个请求解析。
+            """
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return b""
+            if length > MAX_BODY:
+                self._json({"error": f"请求体过大（上限 {MAX_BODY} 字节）"}, 413)
+                self.close_connection = True
+                return None
+            return self.rfile.read(length) if length > 0 else b""
+
         def _handle_login(self):
             """POST /api/login：接受表单或 JSON，密码正确就下发会话 Cookie 并跳回 next。"""
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length)
+            raw = self._read_body()
+            if raw is None:
+                return
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
             fields = {}
             if ctype == "application/x-www-form-urlencoded":
@@ -389,11 +411,14 @@ def make_server(port=None, db_path=None, report_path=None):
                     else:
                         self._json({"error": "report.html 不存在，请先运行 recommend.py"}, 404)
                         return
-                # 注入当前屏蔽名单：报告页「🏷」弹窗据此标出已屏蔽的标签
+                # 注入当前屏蔽名单：报告页「🏷」弹窗据此标出已屏蔽的标签。
+                # 标签名是外部数据，</ 需转义成 <\/（JSON 合法写法），防止标签里
+                # 恰好出现 </script> 时提前闭合脚本上下文（页面级 XSS）
+                blocked_json = json.dumps(blocklist.load(),
+                                          ensure_ascii=False).replace("</", "<\\/")
                 html_text = html_text.replace(
                     "</head>",
-                    "<script>window.BLOCKED_TAGS="
-                    f"{json.dumps(blocklist.load(), ensure_ascii=False)}</script></head>")
+                    f"<script>window.BLOCKED_TAGS={blocked_json}</script></head>")
                 body = html_text.encode("utf-8")
                 self._headers(200, "text/html; charset=utf-8", length=len(body))
                 self.wfile.write(body)
@@ -405,10 +430,12 @@ def make_server(port=None, db_path=None, report_path=None):
             if u.path == "/api/login":
                 self._handle_login()
                 return
+            raw = self._read_body()
+            if raw is None:
+                return
             try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except (ValueError, json.JSONDecodeError):
+                body = json.loads(raw or b"{}")
+            except ValueError:
                 self._json({"error": "bad json"}, 400)
                 return
             if not self._authorized(body):

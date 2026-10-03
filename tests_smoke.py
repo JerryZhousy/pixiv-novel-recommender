@@ -670,6 +670,13 @@ def main():
             assert "window.BLOCKED_TAGS" in html_blk and '"注入标签Y"' in html_blk, \
                 "报告页未注入 BLOCKED_TAGS"
             blocklist.update(remove=["注入标签Y"])
+            # 标签名是外部数据：含 </script> 的屏蔽标签必须转义，否则提前闭合脚本上下文
+            _post("/api/tag_block", {"add": ["</script><b>x"], "password": password})
+            html_esc = urllib.request.urlopen(urllib.request.Request(
+                f"{base}/", headers={"Cookie": cookie})).read().decode("utf-8")
+            assert "<\\/script>" in html_esc and "</script><b>x" not in html_esc, \
+                "BLOCKED_TAGS 注入未转义：标签里的 </script> 会截断脚本上下文"
+            blocklist.update(remove=["</script><b>x"])
 
             # HTTP/1.1 + Content-Length：浏览器可复用连接、明确响应体长度
             #（HTTP/1.0 每次请求重开 TCP，且靠读到 EOF 判定结束）
@@ -678,6 +685,17 @@ def main():
             assert resp_h.version == 11, f"响应应为 HTTP/1.1: {resp_h.version}"
             assert resp_h.getheader("Content-Length") == str(len(body_h)), \
                 "响应缺少正确的 Content-Length"
+
+            # 超大 Content-Length 直接 413 并断开：局域网内恶意请求不能撑爆进程内存
+            c_big = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c_big.request("POST", "/api/impression", body=b"",
+                          headers={"Content-Type": "application/json",
+                                   "Content-Length": str(srv.MAX_BODY + 1)})
+            r_big = c_big.getresponse()
+            r_big.read()
+            c_big.close()
+            assert r_big.status == 413, f"超大请求体应 413: {r_big.status}"
+            print(f"{PASS_MARK} 请求体超过上限（{srv.MAX_BODY} 字节）→ 413 并断开连接")
 
             # 客户端中途断连（手机锁屏/切网/关页面）是正常现象，不能打印 traceback：
             # 否则手机端每关一次页面就刷一整段异常，看着像服务器崩了
