@@ -99,8 +99,9 @@ def main(cfg=None, db_path=None, out_path=None, verbose=True):
             print("[自动调权] 无有效权重，保留原有权重文件不动")
         return weights
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(weights, f, allow_unicode=True, sort_keys=False)
+    from core.files import atomic_write_text
+    atomic_write_text(out_path,
+                      yaml.safe_dump(weights, allow_unicode=True, sort_keys=False))
 
     if verbose:
         if not detail:

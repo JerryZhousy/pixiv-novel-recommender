@@ -39,10 +39,11 @@ def load(p=None):
 def _save(tags, p=None):
     import yaml
 
+    from .files import atomic_write_text
+
     f = path(p)
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(yaml.safe_dump(list(tags), allow_unicode=True, sort_keys=False),
-                 encoding="utf-8")
+    atomic_write_text(f,
+                      yaml.safe_dump(list(tags), allow_unicode=True, sort_keys=False))
 
 
 def update(add=None, remove=None, p=None):

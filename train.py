@@ -20,6 +20,7 @@ import joblib
 import numpy as np
 
 from core import db, features, settings
+from core.files import atomic_write_text
 
 
 def _ts(create_date):
@@ -451,12 +452,11 @@ def main(cfg=None, db_path=None, model_path=None):
                 if len(taste_tags) >= from_taste:
                     break
         out = settings.DATA_DIR / "train_top_tags.json"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(
+        atomic_write_text(
+            out,
             json.dumps({"generated_at": db.now_iso(), "tags": top_tags,
                         "taste_tags": taste_tags},
-                       ensure_ascii=False),
-            encoding="utf-8")
+                       ensure_ascii=False))
         print(f"[订阅] 已写入订阅源：train 口味标签 {top_tags} ｜ "
               f"口味画像（口味塔）标签前 {len(taste_tags)} 名：{taste_tags}")
 

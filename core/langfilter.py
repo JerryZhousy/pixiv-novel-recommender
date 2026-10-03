@@ -29,6 +29,7 @@ import re
 from datetime import datetime
 
 from . import settings
+from .files import atomic_write_text
 
 SKIP_FILENAME = "skipped_lang.json"
 
@@ -168,11 +169,10 @@ def record_skipped(n, channel="", run_id="", only_chinese=True, min_text_length=
         entry["times"] = int(entry.get("times") or 0) + 1
         entry["last_skipped_at"] = now
         works.sort(key=lambda w: str(w.get("last_skipped_at") or ""), reverse=True)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        atomic_write_text(
+            path,
             json.dumps({"updated_at": now, "works": works},
-                       ensure_ascii=False, indent=2),
-            encoding="utf-8")
+                       ensure_ascii=False, indent=2))
     except Exception as e:
         print(f"[警告] 记录语言过滤跳过明细失败：{e}")
 
