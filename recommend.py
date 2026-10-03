@@ -3,6 +3,7 @@
 已评分过的作品（scores 表）自动跳过，重复运行不会重复展示。
 被屏蔽标签命中的作品仍会打分并记录，只是不进报告。
 """
+import bisect
 import json
 import math
 import webbrowser
@@ -38,7 +39,18 @@ def normalize_boost(rec_cfg):
     bt = rec_cfg.get("boost_tags") or []
     factor = float(rec_cfg.get("boost_factor", 2.0))
     if isinstance(bt, dict):
-        return {str(k).strip(): float(v) for k, v in bt.items() if str(k).strip()}
+        out = {}
+        for k, v in bt.items():
+            k = str(k).strip()
+            if not k:
+                continue
+            try:
+                out[k] = float(v)
+            except (TypeError, ValueError):
+                # 配置手误（如 "BL": "high"）不应让整次推荐崩掉，跳过并提示
+                print(f"[警告] boost_tags 的倍率 {k}: {v!r} 不是数字，已忽略")
+                continue
+        return out
     out = {}
     for item in bt:
         if isinstance(item, dict):
@@ -103,6 +115,14 @@ def apply_diversity(candidates, top_n, mmr_lambda=0.7, max_per_author=2):
     return picked
 
 
+def _better_count(pool_sorted, score):
+    """降序池中分数严格高于 score 的个数（并列不算更优）。
+
+    降序列表取负即为升序，二分求边界；避免对整个池子逐条线性扫描。
+    """
+    return bisect.bisect_left(pool_sorted, -score, key=lambda x: -x)
+
+
 def tier_for(score, pool_sorted):
     """按本次候选池的分位数分档（相对名次，不是概率）：前 20% 强推、前 50% 可看、其余略过。
 
@@ -111,7 +131,7 @@ def tier_for(score, pool_sorted):
     n = len(pool_sorted)
     if n == 0:
         return "可看"
-    rank = sum(1 for x in pool_sorted if x > score) + 1  # 并列分数取更优档
+    rank = _better_count(pool_sorted, score) + 1  # 并列分数取更优档
     if rank <= max(1, math.ceil(n * 0.2)):
         return "强推"
     if rank <= max(1, math.ceil(n * 0.5)):
@@ -397,7 +417,7 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
         it["rank"] = rank
         it["tier"] = tier_for(it["score"], pool_scores)
         it["pool_total"] = len(pool)
-        better = sum(1 for x in pool_scores if x > it["score"])
+        better = _better_count(pool_scores, it["score"])
         it["beat_pct"] = int(round(100 * (len(pool) - better) / len(pool))) if pool else 0
     blocked_list.sort(key=lambda i: -i["score"])
 

@@ -1491,7 +1491,8 @@ def main():
             {"A": 2.5, "B": 2.5}
         assert normalize_boost({"boost_tags": {"A": 3.0}}) == {"A": 3.0}
         assert normalize_boost({"boost_tags": [{"A": 3.0}, {"B": 5.0}]}) == ({"A": 3.0, "B": 5.0}), "字典列表写法应逐项合并（否则会变成假标签名）"
-        print(f"{PASS_MARK} boost 赔率加权与配置解析")
+        assert normalize_boost({"boost_tags": {"A": 3.0, "bad": "high"}}) == {"A": 3.0}, "dict 写法的非法倍率应跳过并提示，而不是让推荐崩溃"
+        print(f"{PASS_MARK} boost 赔率加权与配置解析（含非法倍率容错）")
 
         # ---- 3.52 slate 多样性（MMR+作者配额）与分档 ----
         from recommend import apply_diversity, tier_for
@@ -1513,6 +1514,7 @@ def main():
             for a in {i["author"] for i in picked})
 
         assert [tier_for(x, [0.9, 0.5, 0.1]) for x in (0.9, 0.5, 0.1)] ==             ["强推", "可看", "略过"]
+        assert [tier_for(x, [0.9, 0.9, 0.1]) for x in (0.9, 0.9, 0.1)] ==             ["强推", "强推", "略过"], "并列分数应取更优档（与线性扫描口径一致）"
         print(f"{PASS_MARK} slate 多样性：MMR 去冗余 + 同作者配额；分档 前20%强推/前50%可看")
 
         assert "days_since_publish" not in features.FEATURE_COLUMNS,             "时间混淆特征应已移除"
