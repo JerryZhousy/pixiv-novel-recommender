@@ -1094,6 +1094,24 @@ def main():
         assert got == [{"id": 1}], f"bookmarks 去重/停滞保护失败: {got}"
         print(f"{PASS_MARK} bookmarks 翻页保护：去重 + 页数上限 + 停滞检测")
 
+        # 瞬时网络故障（DNS/超时/重置）重试一次：通道不被单次失败截断（不联网）
+        flaky = {"calls": 0}
+
+        def flaky_search(**kw):
+            flaky["calls"] += 1
+            if flaky["calls"] == 1:
+                raise ConnectionError("simulated reset")
+
+            class R:
+                novels = [{"id": 77}]
+            return R()
+
+        c.api.search_novel = flaky_search
+        got_flaky = [int(n["id"]) for n in c.search_novels("奇幻", max_pages=1)]
+        assert got_flaky == [77] and flaky["calls"] == 2, \
+            f"瞬时失败应重试一次并继续: {got_flaky}, calls={flaky['calls']}"
+        print(f"{PASS_MARK} 接口瞬时失败自动重试一次，采集通道不被截断")
+
         # ---- 3.47c 新作/检索候选：自动补充"过于频繁"的标签为检索词（不联网）----
         # 语料 100 行（60 正 / 40 负，p0=0.6，中性带 [0.5,1.2]×p0 → 收藏率 [0.3,0.72]）：
         #   短篇 100/60（篇幅标记，现被 is_content_tag 排除）｜通用A/通用B 40/18（应入选）

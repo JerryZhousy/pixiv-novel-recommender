@@ -104,12 +104,18 @@ class PixivClient:
         skipped_lang = 0
         skipped_len = 0
         for _ in range(max_pages):
+            kwargs = {**(next_qs or {}), **fixed}
             try:
-                kwargs = {**(next_qs or {}), **fixed}
                 res = call(**kwargs)
             except Exception as e:
-                print(f"[警告] 接口调用失败：{e}")
-                break
+                # 瞬时网络故障（DNS/超时/连接重置）重试一次：请求参数是确定性的，
+                # 重发无害；直接放弃会把整条采集通道截断在半路
+                self._wait()
+                try:
+                    res = call(**kwargs)
+                except Exception as e2:
+                    print(f"[警告] 接口调用失败（重试后仍失败，本通道提前结束）：{e} / {e2}")
+                    break
             batch, fresh = [], 0
             for n in (getattr(res, "novels", None) or []):
                 try:
