@@ -104,7 +104,6 @@ FLAG_NAME_MAP = {"is_series": "是否系列", "r18": "R-18", "wish_badge": "続�
 
 def clean_caption(text):
     r"""简介去 HTML 标签/换行，压成单行文本（供 char n-gram 向量化）。"""
-    import re
     t = re.sub(r"<[^>]+>", " ", str(text or ""))
     return re.sub(r"\s+", " ", t).strip()
 

@@ -125,6 +125,12 @@ def main():
     except Exception:
         print("user_id:       （自动获取失败，请到网页版个人主页 URL /users/ 后查看）")
 
+    # code 已用掉、verifier 使命完成；文件留在 data/ 里只会让人误以为还有用
+    try:
+        VERIFIER_FILE.unlink()
+    except OSError:
+        pass
+
 
 if __name__ == "__main__":
     main()
