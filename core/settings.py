@@ -89,6 +89,7 @@ DEFAULTS = {
         "pages": 3,
         "top_n": 50,
         "min_score": 0.0,
+        "explore_slots": 5,
         "blocked_tags": [],
         "blocked_tags_as_negatives": False,
         "boost_tags": [],

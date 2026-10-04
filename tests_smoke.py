@@ -1560,6 +1560,26 @@ def main():
         assert [tier_for(x, [0.9, 0.9, 0.1]) for x in (0.9, 0.9, 0.1)] ==             ["强推", "强推", "略过"], "并列分数应取更优档（与线性扫描口径一致）"
         print(f"{PASS_MARK} slate 多样性：MMR 去冗余 + 同作者配额；分档 前20%强推/前50%可看")
 
+        # ---- 3.53 探索位：中游分位带补进报告尾部，打破纯按分的反馈闭环 ----
+        from recommend import exploration_items
+        epool = [mk(100 + i, round(0.9 - i * 0.05, 4), ["t"]) for i in range(20)]
+        epicks = exploration_items(epool, epool[:5], 2)
+        # 20 部的 30%~70% 分位 = 第 6~14 名；头部 5 部已展示，应从第 6 名开始取
+        assert [i["novel_id"] for i in epicks] == [105, 106], \
+            f"探索位应取 30%~70% 分位带: {[i['novel_id'] for i in epicks]}"
+        assert all(i.get("explore") for i in epicks), "探索项缺 explore 标记"
+        assert not any(i.get("explore") for i in epool[:5]), "头部作品不应被标记为探索"
+        # 分位带与已展示完全重叠（小池子）时不补，不重复展示
+        small = [mk(200 + i, 0.5, ["t"]) for i in range(4)]
+        assert exploration_items(small, small, 2) == [], "分位带全部已展示时应返回空"
+        _exp = dict(rec_items[0])
+        _exp["explore"] = True
+        html_exp = recommend.render_report(cfg, [_exp], [], 0, None)
+        html_exp_m = recommend.render_report(cfg, [_exp], [], 0, None, mobile=True)
+        assert "🧪 探索" in html_exp and "🧪 探索" in html_exp_m, \
+            "报告未渲染探索位徽章（电脑版/手机版）"
+        print(f"{PASS_MARK} 探索位：中游分位带补进报告尾部并渲染徽章（电脑版+手机版）")
+
         assert "days_since_publish" not in features.FEATURE_COLUMNS,             "时间混淆特征应已移除"
         print(f"{PASS_MARK} 评分特征已移除发布时间（老化逻辑不受影响）")
 

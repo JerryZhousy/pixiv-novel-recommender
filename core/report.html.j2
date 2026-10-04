@@ -23,6 +23,7 @@
   .badge.r18b{background:#fde8e8;color:#c0392b}
   .badge.boost{background:#fff7e0;color:#b8860b}
   .badge.source{background:#e9f7f1;color:#18794e}
+  .badge.explore{background:#f3e8fd;color:#6b5b95}
   .fb{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
   .fb button{white-space:nowrap}
   .fb button{font-size:12px;border:1px solid #d8dde5;background:#fff;border-radius:6px;
@@ -138,6 +139,7 @@
           {% if it.is_series %}<span class="badge series">系列</span>{% endif %}
           {% if it.r18 %}<span class="badge r18b">R-18</span>{% endif %}
           {% if it.source_badge %}<span class="badge source">{{ it.source_badge }}</span>{% endif %}
+          {% if it.explore %}<span class="badge explore">🧪 探索</span>{% endif %}
           {% if it.boosted %}<span class="badge boost">★ 高价值：{{ it.boost_tags|join('、') }}</span>{% endif %}
         </div>
         <div class="by">作者：{{ it.author }}</div>
@@ -232,6 +234,8 @@
     不直接成为训练样本；读完喜欢请收藏或点 👍。使用前需在 config.yaml
     配置 web.phpsessid（见 README）。<br>
     所有数据仅保存在本机 data/ 目录。<br>
+    🧪 探索位是模型拿不准的中游作品（候选池 30%~70% 分位），刻意展示来收集反馈，
+    多用 👍/👎 教它。<br>
     <a id="moblink" href="/m">📱 手机版打分页面</a>（同一份报告，适合手机屏幕的布局）
   </footer>
 </div>

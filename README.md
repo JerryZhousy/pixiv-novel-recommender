@@ -107,6 +107,7 @@ cp config.example.yaml config.yaml       # Windows: copy config.example.yaml con
 | `subscribe.tags` / `auto_from_boost` / `from_train` / `from_taste` | **订阅标签**：手动列表 + 自动调权 top N + train 口味前 N + 口味画像（口味塔）标签前 N，见「订阅标签」 |
 | `recommend.blocked_tags` | **标签屏蔽名单**（报告页「🏷」按钮写入 `data/blocked_tags.yaml`，两者合并），见下文 |
 | `recommend.diversity` / `mmr_lambda` / `max_per_author` | 整屏多样性：MMR 重排 + 同作者配额，避免同题材/同作者刷屏 |
+| `recommend.explore_slots` | 探索位：从候选池 30%~70% 分位挑 N 部"模型拿不准"的作品补进报告尾部收集反馈（0 = 关闭） |
 | `recommend.boost_tags` | **高价值标签**，见下文 |
 | `output.local_server` / `serve_port` | 报告以本地服务器打开（👍/👎 可用）/ 端口 |
 | `output.listen` | `"lan"` 允许手机局域网远程打分（密码登录）/ `"localhost"` 仅本机 |

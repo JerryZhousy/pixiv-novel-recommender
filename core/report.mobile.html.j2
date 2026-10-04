@@ -32,6 +32,7 @@
   .badge.r18b{background:#fde8e8;color:#c0392b}
   .badge.boost{background:#fff7e0;color:#b8860b}
   .badge.source{background:#e9f7f1;color:#18794e}
+  .badge.explore{background:#f3e8fd;color:#6b5b95}
   .by{font-size:13px;color:#666;margin:5px 0 0}
   .tags{margin:8px 0 0;display:flex;flex-wrap:wrap;gap:6px}
   .tag{font-size:12px;background:#eef1f6;border-radius:4px;padding:3px 9px;color:#445}
@@ -141,6 +142,7 @@
           {% if it.is_series %}<span class="badge series">系列</span>{% endif %}
           {% if it.r18 %}<span class="badge r18b">R-18</span>{% endif %}
           {% if it.source_badge %}<span class="badge source">{{ it.source_badge }}</span>{% endif %}
+          {% if it.explore %}<span class="badge explore">🧪 探索</span>{% endif %}
           {% if it.boosted %}<span class="badge boost">★ {{ it.boost_tags|join('、') }}</span>{% endif %}
         </div>
       </div>
@@ -229,6 +231,7 @@
   <footer>
     👍/😐/👎/🚫 打分会直接成为训练样本；🔖 稍后再看加入 pixiv「标记」，
     不直接成为训练样本。分数由本地训练的口味模型生成，仅供参考。<br>
+    🧪 探索位 = 模型拿不准的中游作品，故意展示来收集反馈。<br>
     <a id="desklink" href="/">💻 切换到电脑版页面</a>（适合宽屏浏览的完整布局）
   </footer>
 </div>

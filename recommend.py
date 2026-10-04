@@ -115,6 +115,29 @@ def apply_diversity(candidates, top_n, mmr_lambda=0.7, max_per_author=2):
     return picked
 
 
+def exploration_items(pool, shown, n_slots):
+    """探索位：从候选池 30%~70% 分位带挑 n_slots 部，补进报告尾部。
+
+    纯按分展示只会收集头部反馈，模型永远不知道中游作品喜不喜欢（反馈闭环）。
+    探索项打上 explore 标记（模板渲染「🧪 探索」徽章）；被点开后走
+    clicked_unbookmarked / 收藏 等通道，比头部作品的反馈更有信息量。
+    pool 必须已按分数降序；已在 shown 里的不重复选；分位带不足时有多少给多少。
+    """
+    n = len(pool)
+    lo = max(1, math.ceil(n * 0.3))
+    hi = max(1, math.ceil(n * 0.7))
+    shown_ids = {i["novel_id"] for i in shown}
+    picks = []
+    for rank, it in enumerate(pool, 1):
+        if len(picks) >= n_slots:
+            break
+        if not (lo <= rank <= hi) or it["novel_id"] in shown_ids:
+            continue
+        it["explore"] = True
+        picks.append(it)
+    return picks
+
+
 def _better_count(pool_sorted, score):
     """降序池中分数严格高于 score 的个数（并列不算更优）。
 
@@ -409,12 +432,20 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
     pool.sort(key=lambda i: -i["score"])
 
     dcfg = cfg["recommend"]
+    top_n = int(dcfg.get("top_n", 50))
+    # 探索位：从候选池中游（30%~70% 分位）刻意挑几部补进报告尾部——纯按分展示
+    # 只会收集头部反馈，模型永远不知道中游作品喜不喜欢（反馈闭环）
+    explore_n = int(dcfg.get("explore_slots", 0) or 0)
+    explore_n = max(0, min(explore_n, top_n // 2))  # 主体仍是高分，探索位最多占一半
+    main_n = max(1, top_n - explore_n)
     if dcfg.get("diversity", True):
-        shown = apply_diversity(pool, int(dcfg.get("top_n", 50)),
+        shown = apply_diversity(pool, main_n,
                                 float(dcfg.get("mmr_lambda", 0.7)),
                                 int(dcfg.get("max_per_author", 2)))
     else:
-        shown = pool[: int(dcfg.get("top_n", 50))]
+        shown = pool[:main_n]
+    if explore_n and len(pool) > len(shown):
+        shown = shown + exploration_items(pool, shown, explore_n)
 
     pool_scores = [i["score"] for i in pool]
     for rank, it in enumerate(shown, 1):
