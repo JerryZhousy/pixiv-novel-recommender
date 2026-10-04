@@ -6,6 +6,10 @@
   - 简介     → char n-gram TF-IDF（可选，train.caption_features；易过拟合，见 README）
   - 数值     → 字数/收藏数/浏览数/同系列已收藏数（log1p+标准化）、是否系列、
                是否 R-18（原样通过）
+  - 比值     → 收藏密度（收藏/字数）、收藏转化率（收藏/浏览）——线性模型学不出
+               计数特征间的交互，比值让"单位字数/单位浏览的收藏效率"直接入模
+  - 个性化   → 作者收藏数（该作者已被收藏的部数，连续值；与作者 one-hot 的
+               "是不是高频作者"互补，且不设 top_authors 的硬截断）
   - 不包含"发布距今天数"：它是时间混淆的主要载体，已从评分特征移除
     （老化窗口逻辑用独立的 days_since_publish()，不受影响）
 """
@@ -85,9 +89,14 @@ def extract_wish_badge(tags):
 FEATURE_COLUMNS = [
     "tags_str", "author_str", "caption",
     "text_length", "total_bookmarks", "total_view", "series_likes", "users_badge",
+    "bookmark_density", "view_bookmark_rate", "author_likes",
     "is_series", "r18", "wish_badge",
 ]
-COUNT_COLS = ["text_length", "total_bookmarks", "total_view", "series_likes", "users_badge"]
+COUNT_COLS = ["text_length", "total_bookmarks", "total_view", "series_likes", "users_badge",
+              "bookmark_density", "view_bookmark_rate"]
+# 个性化计数特征：进口味塔与全特征模型，不进质量塔/元数据基线（它们是口味信号，
+# 混进"仅元数据"基线会让混淆诊断失去意义）
+PERSONAL_COUNT_COLS = ["author_likes"]
 # 0/1 标志列：直接 passthrough（不做 log/标准化）
 FLAG_COLS = ["is_series", "r18", "wish_badge"]
 
@@ -98,6 +107,9 @@ COUNT_NAME_MAP = {
     "total_view": "浏览数",
     "series_likes": "同系列已收藏数",
     "users_badge": "users入り徽章",
+    "bookmark_density": "收藏密度",
+    "view_bookmark_rate": "收藏转化率",
+    "author_likes": "作者收藏数",
 }
 FLAG_NAME_MAP = {"is_series": "是否系列", "r18": "R-18", "wish_badge": "続編希望"}
 
@@ -155,11 +167,13 @@ def split_tag(tag):
     return seen
 
 
-def record_to_feature_row(rec, top_authors, series_likes=None):
+def record_to_feature_row(rec, top_authors, series_likes=None, author_likes=None):
     """数据库行（或 parse_novel 结果）→ 特征行 dict。
 
     series_likes：{系列名: 同系列已收藏部数}（db.series_like_counts 的结果），
     即"同系列加分"——同系列前几部你都收藏了，后续部数理应获得更高先验。
+    author_likes：{作者id字符串: 已收藏部数}（db.author_like_counts 的结果），
+    同理是"同作者加分"的连续版。
     """
     tags = rec.get("tags") or []
     if isinstance(tags, str):
@@ -167,13 +181,21 @@ def record_to_feature_row(rec, top_authors, series_likes=None):
     st = rec.get("series_title") or ""
     # users入り 徽章与続編希望 等读者愿望标签都不是内容标签
     content_tags = [t for t in tags if is_content_tag(t)]
+    tl = float(rec.get("text_length") or 0)
+    bm = float(rec.get("total_bookmarks") or 0)
+    tv = float(rec.get("total_view") or 0)
+    uid = rec.get("user_id")
     return {
         "tags_str": TAG_SEP.join(t for t in content_tags if t),
-        "author_str": author_token(rec.get("user_id"), top_authors),
-        "text_length": float(rec.get("text_length") or 0),
-        "total_bookmarks": float(rec.get("total_bookmarks") or 0),
-        "total_view": float(rec.get("total_view") or 0),
+        "author_str": author_token(uid, top_authors),
+        "text_length": tl,
+        "total_bookmarks": bm,
+        "total_view": tv,
+        # 比值特征：分母下限 1.0 防除零；无浏览/短篇不会冒出天文数字
+        "bookmark_density": bm / max(tl, 1.0),
+        "view_bookmark_rate": bm / max(tv, 1.0),
         "series_likes": float((series_likes or {}).get(st, 0)),
+        "author_likes": float((author_likes or {}).get(str(uid) if uid is not None else "", 0)),
         "users_badge": float(extract_users_badge(tags)),
         "wish_badge": float(extract_wish_badge(tags)),
         # 不把"发布距今"作为特征：它是时间混淆的主要载体（推荐流偏新→易被标负）；
@@ -184,9 +206,10 @@ def record_to_feature_row(rec, top_authors, series_likes=None):
     }
 
 
-def build_frame(records, top_authors, series_likes=None):
+def build_frame(records, top_authors, series_likes=None, author_likes=None):
     import pandas as pd
-    rows = [record_to_feature_row(r, top_authors, series_likes) for r in records]
+    rows = [record_to_feature_row(r, top_authors, series_likes, author_likes)
+            for r in records]
     return pd.DataFrame(rows, columns=FEATURE_COLUMNS)
 
 
@@ -200,6 +223,17 @@ def series_like_counts_from_rows(rows):
         r.get("series_title") or "" for r in rows
         if r.get("label") == 1 and r.get("is_series") and r.get("series_title")
     )
+    return dict(c)
+
+
+def author_like_counts_from_rows(rows):
+    """从已标注行统计各作者已收藏部数（db.author_like_counts 的行内版本）。
+
+    时间切分评估必须用训练段行构建，避免留出期标签泄漏进特征。
+    """
+    from collections import Counter
+    c = Counter(str(r["user_id"]) for r in rows
+                if r.get("label") == 1 and r.get("user_id"))
     return dict(c)
 
 
@@ -259,14 +293,17 @@ def build_pipeline(train_cfg, numeric_only=False, taste_only=False):
                     max_features=int(train_cfg.get("caption_max_features", 30000)),
                     sublinear_tf=True), "caption"))
         if taste_only:
-            # 口味塔的数值块只含"同系列已收藏数"（个性化），不含热度/字数/标志
+            # 口味塔的数值块只含"个性化计数"（同系列/作者已收藏数），
+            # 不含热度/字数/比值等客观信号
             transformers.append(
                 ("counts", Pipeline([("log", FunctionTransformer(np.log1p)),
-                                     ("scale", StandardScaler())]), ["series_likes"]))
+                                     ("scale", StandardScaler())]),
+                 ["series_likes"] + PERSONAL_COUNT_COLS))
         else:
             transformers += [
                 ("counts", Pipeline([("log", FunctionTransformer(np.log1p)),
-                                     ("scale", StandardScaler())]), COUNT_COLS),
+                                     ("scale", StandardScaler())]),
+                 COUNT_COLS + PERSONAL_COUNT_COLS),
                 ("flags", "passthrough", FLAG_COLS),
             ]
         prep = ColumnTransformer(transformers)
@@ -396,7 +433,7 @@ class TwoTowerScorer:
         return 1.0 / (1.0 + np.exp(-z))
 
 
-def score_records(model, records, top_authors=None, series_likes=None):
+def score_records(model, records, top_authors=None, series_likes=None, author_likes=None):
     """统一评分入口：任何 model 都返回每条 P(喜欢) 的一维数组。
 
     model 为 train.py 保存的 dict；旧格式（仅 pipeline）自动包装为 PipelineScorer。
@@ -404,5 +441,5 @@ def score_records(model, records, top_authors=None, series_likes=None):
     if top_authors is None:
         top_authors = set(model.get("top_authors") or [])
     scorer = model.get("scorer") or PipelineScorer(model["pipeline"])
-    X = build_frame(records, top_authors, series_likes)
+    X = build_frame(records, top_authors, series_likes, author_likes)
     return scorer.predict_proba(X)

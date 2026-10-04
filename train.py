@@ -127,7 +127,8 @@ def temporal_eval(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10, numeric_only
     tr_rows = [rows[i] for i in tr_idx]
     top = set() if numeric_only else features.top_author_ids(tr_rows, int(tcfg["top_authors"]))
     sl = None if numeric_only else features.series_like_counts_from_rows(tr_rows)
-    X = features.build_frame(rows, top, sl)
+    al = None if numeric_only else features.author_like_counts_from_rows(tr_rows)
+    X = features.build_frame(rows, top, sl, al)
     pipe = clone(features.build_pipeline(tcfg, numeric_only=numeric_only))
     pipe.fit(X.iloc[tr_idx], y_bin[tr_idx], clf__sample_weight=w[tr_idx])
     proba = pipe.predict_proba(X.iloc[ev_idx])[:, 1]
@@ -201,7 +202,8 @@ def temporal_eval_two_tower(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10):
     tr_rows = [rows[i] for i in tr_idx]
     top = features.top_author_ids(tr_rows, int(tcfg["top_authors"]))
     sl = features.series_like_counts_from_rows(tr_rows)
-    X = features.build_frame(rows, top, sl)
+    al = features.author_like_counts_from_rows(tr_rows)
+    X = features.build_frame(rows, top, sl, al)
 
     quality = features.build_pipeline(tcfg, numeric_only=True)
     taste = features.build_pipeline(tcfg, taste_only=True)
@@ -243,11 +245,11 @@ def temporal_eval_two_tower(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10):
     }
 
 
-def fit_two_tower(rows, tcfg, y_bin, w, top_authors, series_likes):
+def fit_two_tower(rows, tcfg, y_bin, w, top_authors, series_likes, author_likes=None):
     """全量数据拟合两塔 + 全量 OOF 拟合组合器，返回 TwoTowerScorer。"""
     from sklearn.base import clone
 
-    X = features.build_frame(rows, top_authors, series_likes)
+    X = features.build_frame(rows, top_authors, series_likes, author_likes)
     quality = features.build_pipeline(tcfg, numeric_only=True)
     taste = features.build_pipeline(tcfg, taste_only=True)
     n_splits = min(int(tcfg["cv_folds"]),
@@ -311,7 +313,8 @@ def main(cfg=None, db_path=None, model_path=None):
 
     top_authors = features.top_author_ids(rows, int(tcfg["top_authors"]))
     series_likes = features.series_like_counts_from_rows(rows)
-    X = features.build_frame(rows, top_authors, series_likes)
+    author_likes = features.author_like_counts_from_rows(rows)
+    X = features.build_frame(rows, top_authors, series_likes, author_likes)
     pipeline = features.build_pipeline(tcfg)
     times = np.array([_ts(r.get("create_date")) for r in rows])
 
@@ -385,7 +388,8 @@ def main(cfg=None, db_path=None, model_path=None):
     scorer = None
     q_pos, q_neg = [], []
     if saved_two_tower:
-        scorer = fit_two_tower(rows, tcfg, y_bin, w, top_authors, series_likes)
+        scorer = fit_two_tower(rows, tcfg, y_bin, w, top_authors, series_likes,
+                               author_likes)
         pos_profile, neg_profile = features.taste_profile(scorer.taste_pipeline, rows)
         q_pos, q_neg = features.taste_profile(scorer.quality_pipeline, rows)
     else:

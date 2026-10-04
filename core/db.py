@@ -687,6 +687,15 @@ def series_like_counts(conn):
     return {r["series_title"]: r["c"] for r in rows}
 
 
+def author_like_counts(conn):
+    """各作者已收藏部数（"作者收藏数"特征的数据源，与 series_like_counts 同构）。"""
+    rows = conn.execute(
+        "SELECT user_id, COUNT(*) c FROM novels "
+        "WHERE label=1 AND user_id IS NOT NULL GROUP BY user_id"
+    ).fetchall()
+    return {str(r["user_id"]): r["c"] for r in rows}
+
+
 def counts(conn):
     row = conn.execute(
         """SELECT COUNT(*) total,

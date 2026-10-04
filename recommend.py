@@ -189,7 +189,7 @@ def to_item(rec, score, matched):
 
 
 def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=7,
-               series_likes=None, run_id=None):
+               series_likes=None, author_likes=None, run_id=None):
     """对推荐流中的新作品打分并入库，返回 (shown, blocked_list, new_count)。
 
     标签语义（PU 式）：打分只表示"进了报告"，训练标签要等你真的点开读过：
@@ -217,7 +217,8 @@ def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=
         return [], [], 0
 
     recs = [db.parse_novel(n) for _, n in pending]
-    probs = features.score_records(model, recs, series_likes=series_likes)
+    probs = features.score_records(model, recs, series_likes=series_likes,
+                                   author_likes=author_likes)
 
     shown, blocked_list, new_count = [], [], 0
     for (nid, n), rec, raw in zip(pending, recs, probs):
@@ -252,7 +253,8 @@ def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=
 
 
 def pending_recommend_items(conn, model, blocked_tags, boost_map=None,
-                            series_likes=None, exclude_ids=None, limit=500):
+                            series_likes=None, author_likes=None, exclude_ids=None,
+                            limit=500):
     """补充尚未处理的历史候选，返回展示项（格式同 score_feed）。
 
     报告不应只含本次新抓的：窗口内曝光过、你还没处理的（label=NULL——没点链接
@@ -278,7 +280,8 @@ def pending_recommend_items(conn, model, blocked_tags, boost_map=None,
     recs = [dict(r) for r in rows if r["novel_id"] not in exclude_ids]
     if not recs:
         return []
-    probs = features.score_records(model, recs, series_likes=series_likes)
+    probs = features.score_records(model, recs, series_likes=series_likes,
+                                   author_likes=author_likes)
 
     items = []
     for rec, raw in zip(recs, probs):
@@ -359,10 +362,11 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
     conn = db.connect(db_path)
     run_id = db.new_run_id()  # 本次推荐运行批次号，随首次入库写入 novels.run_id
     series_likes = db.series_like_counts(conn)
+    author_likes = db.author_like_counts(conn)
     shown, blocked_list, new_count = score_feed(
         conn, feed, model, blocked_tags, boost_map,
         feed_aging_days=float(cfg["collect"].get("feed_aging_days", 7)),
-        series_likes=series_likes, run_id=run_id,
+        series_likes=series_likes, author_likes=author_likes, run_id=run_id,
     )
     # 顺带做老化转正：窗口内未标注的作品到期后转为负样本
     aged = db.age_unlabeled(conn, {
@@ -396,7 +400,7 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
     # 补充历史未处理作品：报告不只有本次新抓的，上次没处理的这次还在
     extra = pending_recommend_items(
         conn, model, blocked_tags, boost_map, series_likes=series_likes,
-        exclude_ids={i["novel_id"] for i in shown})
+        author_likes=author_likes, exclude_ids={i["novel_id"] for i in shown})
     if extra:
         print(f"[推荐] 补充 {len(extra)} 部历史未处理作品（未读/未评分/未收藏）")
         shown = shown + extra

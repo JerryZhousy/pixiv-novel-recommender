@@ -1577,6 +1577,34 @@ def main():
         assert X_n["series_likes"].iloc[0] == 0.0, "未传映射时应为 0"
         print(f"{PASS_MARK} 系列/简介特征：同系列已收藏数=3、caption 清洗入列")
 
+        # ---- 比值特征与作者收藏数：线性模型学不出的交互直接入模 ----
+        rec_r = db.parse_novel(fake_novel(48301, ["奇幻"], 101, text_length=2000,
+                                          total_bookmarks=100, total_view=5000))
+        X_r2 = features.build_frame([rec_r], set(), series_likes={"某系列": 2},
+                                    author_likes={"101": 7, "999": 1})
+        assert X_r2["bookmark_density"].iloc[0] == 0.05, \
+            f"收藏密度错误: {X_r2['bookmark_density'].iloc[0]}"
+        assert X_r2["view_bookmark_rate"].iloc[0] == 0.02, \
+            f"收藏转化率错误: {X_r2['view_bookmark_rate'].iloc[0]}"
+        assert X_r2["author_likes"].iloc[0] == 7.0, "作者收藏数未生效"
+        assert features.build_frame([rec_r], set())["author_likes"].iloc[0] == 0.0, \
+            "未传映射时作者收藏数应为 0"
+        # 分母为 0 不炸：无浏览/无字数按分母下限 1.0 退化，不产生除零
+        rec_z = db.parse_novel(fake_novel(48302, ["奇幻"], 101, text_length=0,
+                                          total_bookmarks=30, total_view=0))
+        X_z = features.build_frame([rec_z], set())
+        assert X_z["view_bookmark_rate"].iloc[0] == 30.0 \
+            and X_z["bookmark_density"].iloc[0] == 30.0, "分母为 0 时应按 1.0 退化"
+        # 行内版作者收藏数统计（时间切分防泄漏用）：只数正样本
+        alr = features.author_like_counts_from_rows(
+            [{"label": 1, "user_id": 101}, {"label": 1, "user_id": 101},
+             {"label": 0, "user_id": 101}, {"label": 1, "user_id": 102}])
+        assert alr == {"101": 2, "102": 1}, f"作者收藏数统计错误: {alr}"
+        alc = db.author_like_counts(conn)
+        assert alc.get("101", 0) >= 1, "db.author_like_counts 未统计到收藏作者"
+        print(f"{PASS_MARK} 比值/个性化特征：收藏密度=0.05、转化率=0.02、作者收藏数=7"
+              "（分母 0 退化、未传映射为 0）")
+
         # ---- users入り 人气徽章：不进内容标签，单独作数值特征 ----
         rec_b = db.parse_novel(fake_novel(
             48001, ["オリジナルR-18小説100users入り", "纯爱"], 101))

@@ -194,7 +194,8 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
         return []
 
     recs = [dict(r) for r in rows]
-    probs = features.score_records(model, recs, series_likes=db.series_like_counts(conn))
+    probs = features.score_records(model, recs, series_likes=db.series_like_counts(conn),
+                                   author_likes=db.author_like_counts(conn))
 
     items = []
     for rec, raw in zip(recs, probs):
