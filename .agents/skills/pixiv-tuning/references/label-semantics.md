@@ -20,6 +20,7 @@ record_feedback / age_unlabeled / age_impressions）。本文是这些代码行�
 | 0 | 可靠难负样本 | `follow_unbookmarked`（关注新作首次抓取后过窗未收藏） | 1.0 |
 | 0 | 带噪难负样本 | `new_unbookmarked`（新作/检索采样点击后过窗；历史行可保留） | 1.0 |
 | 0 | 可靠负样本 | `read_unbookmarked`（已读未收藏，Premium 阅读历史） | 0.7 |
+| 0 | 可靠负样本 | `clicked_unbookmarked`（报告页点开链接读过、过窗未收藏；`age_impressions` 转正） | 0.7 |
 | 0 | 带噪难负样本 | `recommended_unbookmarked`（推荐流点击后过窗未收藏） | 0.5 |
 | 0 | 最弱负样本 | `title_skipped`（插件曝光过窗未点开） | 0.3 |
 | NULL | 待处理候选 | `recommended_recent` / `follow_recent` / `new_recent`（首次发现一律 NULL，等点击或首次抓取满窗）、`subscription`（订阅抓取） | 不参与训练 |

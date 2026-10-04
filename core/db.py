@@ -93,6 +93,10 @@ def connect(db_path=None):
         _restore_unclicked_recommended_negatives(conn)
         conn.execute("PRAGMA user_version = 6")
         conn.commit()
+    if version < 7:
+        _restore_unclicked_new_negatives(conn)
+        conn.execute("PRAGMA user_version = 7")
+        conn.commit()
     return conn
 
 
@@ -132,6 +136,24 @@ def _restore_unclicked_recommended_negatives(conn):
     conn.execute(
         """UPDATE novels AS n SET label=NULL, label_source='recommended_recent'
            WHERE n.label=0 AND n.label_source='recommended_unbookmarked'
+             AND NOT EXISTS (
+                 SELECT 1 FROM impressions i
+                 WHERE i.novel_id=n.novel_id AND i.clicked_at IS NOT NULL
+             )"""
+    )
+
+
+def _restore_unclicked_new_negatives(conn):
+    """迁移 v7：撤销旧规则把无点击证据的新作采样直接判负的污染（v6 的 new 通道版）。
+
+    de793dd 之前新作/检索采样候选"首次发现即判负"：novel_new/检索抓到的作品
+    没等用户接触就被标成 new_unbookmarked。没有点击证据就无法证明用户见过
+    作品——与 v6 对 recommended_unbookmarked 的处理一致，恢复为待处理候选；
+    有 clicked_at 的行保留（符合现行"点击后过窗"规则）。
+    """
+    conn.execute(
+        """UPDATE novels AS n SET label=NULL, label_source='new_recent'
+           WHERE n.label=0 AND n.label_source='new_unbookmarked'
              AND NOT EXISTS (
                  SELECT 1 FROM impressions i
                  WHERE i.novel_id=n.novel_id AND i.clicked_at IS NOT NULL

@@ -1782,7 +1782,10 @@ def main():
             "INSERT INTO novels VALUES(51001, '', '[]', 0, 'recommended_unbookmarked', '2024-01-01');"
             "INSERT INTO novels VALUES(51002, '', '[]', 0, 'recommended_unbookmarked', '2024-01-01');"
             "INSERT INTO novels VALUES(51003, '', '[]', 0, 'follow_unbookmarked', '2024-01-01');"
+            "INSERT INTO novels VALUES(51004, '', '[]', 0, 'new_unbookmarked', '2024-01-01');"
+            "INSERT INTO novels VALUES(51005, '', '[]', 0, 'new_unbookmarked', '2024-01-01');"
             "INSERT INTO impressions VALUES(51002, '2024-01-01T00:00:00');"
+            "INSERT INTO impressions VALUES(51005, '2024-01-01T00:00:00');"
             "PRAGMA user_version=1;")
         lc.commit()
         lc.close()
@@ -1794,9 +1797,12 @@ def main():
         assert legacy_labels[51001] == (None, "recommended_recent") \
             and legacy_labels[51002] == (0, "recommended_unbookmarked") \
             and legacy_labels[51003] == (0, "follow_unbookmarked"), legacy_labels
-        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 6, "user_version 未升到 6"
+        # v7：无点击证据的历史 new_unbookmarked 同样撤销；有点击证据的保留
+        assert legacy_labels[51004] == (None, "new_recent") \
+            and legacy_labels[51005] == (0, "new_unbookmarked"), legacy_labels
+        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 7, "user_version 未升到 7"
         lc2.close()
-        print(f"{PASS_MARK} run_id 与 v6 迁移：只撤销无点击证据的历史推荐负例")
+        print(f"{PASS_MARK} run_id 与 v6/v7 迁移：只撤销无点击证据的历史推荐/新作负例")
 
         # ---- 4. 去重：同一批 feed 再跑一次应零新增 ----
         stats2 = recommend.main(cfg, db_path=db_path, model_path=model_path,
