@@ -97,7 +97,7 @@ train:
 
 # ============ 自动调权（tune_boost.py，可选）============
 auto_boost:
-  # 按标签收藏率生成高价值标签权重；近期作品算得更重（recent_days 内权重 recent_weight）
+  # 按标签收藏倾向（odds ratio）生成高价值标签权重；近期作品算得更重
   recent_days: 90
   recent_weight: 0.5
   # 样本太少的标签不参与（至少 min_total 部），收藏率做平滑（smoothing）

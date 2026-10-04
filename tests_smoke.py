@@ -442,6 +442,31 @@ def main():
         assert "中评独有" not in wq and "共同" in wq, f"中评泄漏进收藏率统计: {wq}"
         print(f"{PASS_MARK} 中等评价不进收藏率统计（训练计入、统计排除）")
 
+        # odds 语义：倍率 = 收藏率 odds / 全库 odds，与 apply_boost 的 odds 乘法同量纲。
+        # 全收藏标签能顶到 max_factor——旧 risk-ratio 会被 1/r0 压死在高收藏率库下
+        _d = "2025-06-01T00:00:00+09:00"
+        w_odds, _ = tune_boost.compute_weights(
+            [{"label": 1, "label_source": "bookmark_public",
+              "tags": json.dumps(["满命中"]), "create_date": _d}] * 10
+            + [{"label": 0, "label_source": "new_unbookmarked",
+                "tags": json.dumps([]), "create_date": _d}] * 10
+            + [{"label": 1, "label_source": "bookmark_public",
+                "tags": json.dumps(["七成"]), "create_date": _d}] * 8
+            + [{"label": 0, "label_source": "new_unbookmarked",
+                "tags": json.dumps(["七成"]), "create_date": _d}] * 2,
+            {"min_total": 5, "smoothing": 5.0, "recent_weight": 0.5,
+             "recent_days": 90, "min_factor": 1.0, "max_factor": 3.0})
+        # 全库 18 正 / 12 负（r0=0.6）；"七成" p=8,q=2 → rate=11/15，odds 比 = 2.75/1.5 = 1.83
+        assert w_odds["满命中"] == 3.0, f"全收藏标签应顶到上限（旧实现最多 ≈1.25）: {w_odds}"
+        assert abs(w_odds["七成"] - 1.83) < 1e-9, f"odds 倍率计算错误: {w_odds['七成']}"
+        # 全正库（无负样本）odds 无定义：不生成权重而不是除零崩溃
+        assert tune_boost.compute_weights(
+            [{"label": 1, "label_source": "bookmark_public", "tags": json.dumps(["甲"]),
+              "create_date": _d}],
+            {"min_total": 1, "smoothing": 1.0, "recent_weight": 0.5,
+             "recent_days": 90, "min_factor": 1.0, "max_factor": 3.0}) == ({}, [])
+        print(f"{PASS_MARK} 自动调权 odds 语义：全收藏标签顶到上限、odds 比精确、全正库安全跳过")
+
         meta2 = train.main(cfg, db_path=db_path, model_path=model_path)
         assert meta2["temporal_auc"] is not None and meta2["n_dislike"] >= 1, \
             f"含 👎 的训练失败: {meta2}"
