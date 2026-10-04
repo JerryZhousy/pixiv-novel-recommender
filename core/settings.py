@@ -63,6 +63,11 @@ DEFAULTS = {
         "caption_features": False,
         "caption_min_df": 5,
         "caption_max_features": 30000,
+        # 标签共现对特征：出现 ≥ N 次的标签对才入模（TF-IDF），捕捉"标签组合"
+        # 的子题材信号；高维稀疏易过拟合（与 caption_features 同类风险），0 = 关闭。
+        # 默认关闭：实测当前库在时间切分上无增益（min_df 5/10 均略降融合 AUC），
+        # 数据量上去后可再试 5~10
+        "tag_pair_min_df": 0,
         # 两塔（train.model == "two_tower"）：质量塔 + 口味塔在 logit 空间融合
         "two_tower": {
             "combiner_c": 1.0,       # 组合器（2 特征 LR）的正则强度倒数

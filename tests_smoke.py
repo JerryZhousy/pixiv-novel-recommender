@@ -1625,6 +1625,36 @@ def main():
         print(f"{PASS_MARK} 比值/个性化特征：收藏密度=0.05、转化率=0.02、作者收藏数=7"
               "（分母 0 退化、未传映射为 0）")
 
+        # ---- 标签对（共现）特征：组合信号显式成词，tag_pair_min_df 开关 ----
+        _dp = "2025-06-01T00:00:00+09:00"
+        rows_pair = [
+            {"label": 1, "user_id": 301, "user_name": "作者",
+             "tags": json.dumps(["催眠", "洗脑"]), "text_length": 100,
+             "total_bookmarks": 10, "total_view": 10, "create_date": _dp},
+            {"label": 1, "user_id": 302, "user_name": "作者",
+             "tags": json.dumps(["催眠", "洗脑"]), "text_length": 100,
+             "total_bookmarks": 10, "total_view": 10, "create_date": _dp},
+            {"label": 0, "user_id": 303, "user_name": "作者",
+             "tags": json.dumps(["校园"]), "text_length": 100,
+             "total_bookmarks": 10, "total_view": 10, "create_date": _dp},
+            {"label": 0, "user_id": 304, "user_name": "作者",
+             "tags": json.dumps(["催眠"]), "text_length": 100,
+             "total_bookmarks": 10, "total_view": 10, "create_date": _dp},
+        ]
+        X_pair = features.build_frame(rows_pair, set())
+        assert X_pair["tag_pairs_str"].iloc[0] == "催眠\x1e洗脑", \
+            f"标签对构造错误: {X_pair['tag_pairs_str'].iloc[0]!r}"
+        pipe_pair = features.build_pipeline({"model": "logreg", "tag_pair_min_df": 2})
+        pipe_pair.fit(X_pair, [1, 1, 0, 0])
+        pos_pair, _ = features.taste_profile(pipe_pair, rows_pair, top_pos=50, top_neg=0)
+        assert any(n.startswith("标签对:") for n, _ in pos_pair), \
+            f"标签对特征未入模: {pos_pair[:5]}"
+        # 0 = 关闭：管道不含 tag_pairs 块
+        pipe_off = features.build_pipeline({"model": "logreg", "tag_pair_min_df": 0})
+        assert "tag_pairs" not in {t[0] for t in pipe_off.named_steps["prep"].transformers}, \
+            "tag_pair_min_df=0 应关闭标签对特征"
+        print(f"{PASS_MARK} 标签对特征：共现显式成词入模（tag_pair_min_df 开关，0 关闭）")
+
         # ---- users入り 人气徽章：不进内容标签，单独作数值特征 ----
         rec_b = db.parse_novel(fake_novel(
             48001, ["オリジナルR-18小説100users入り", "纯爱"], 101))

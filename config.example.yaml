@@ -78,6 +78,9 @@ train:
   caption_features: false
   caption_min_df: 5
   caption_max_features: 30000
+  # 【标签对】出现 ≥ N 次的标签共现对入模（捕捉"标签组合"的子题材信号）；
+  # 高维稀疏易过拟合，默认 0 关闭（实测当前库无增益），数据多了可试 5~10
+  tag_pair_min_df: 0
   # 两塔模型：融合层强度 / 融合不优于质量塔时自动回退单模型
   two_tower:
     combiner_c: 1.0

@@ -15,10 +15,12 @@
 """
 import json
 import re
+from itertools import combinations
 
 import numpy as np
 
 TAG_SEP = "\x1f"  # 标签之间的分隔符，正常标签不会包含它
+PAIR_SEP = "\x1e"  # 标签对内部两个标签的连接符（单元分隔符，正常标签不会包含）
 
 # "users入り" 人气徽章（100users入り / オリジナルR-18小説100users入り 等）：
 # 是社区收藏数阈值标记，不是内容描述——不进内容标签特征，
@@ -87,7 +89,7 @@ def extract_wish_badge(tags):
 
 
 FEATURE_COLUMNS = [
-    "tags_str", "author_str", "caption",
+    "tags_str", "tag_pairs_str", "author_str", "caption",
     "text_length", "total_bookmarks", "total_view", "series_likes", "users_badge",
     "bookmark_density", "view_bookmark_rate", "author_likes",
     "is_series", "r18", "wish_badge",
@@ -187,6 +189,7 @@ def record_to_feature_row(rec, top_authors, series_likes=None, author_likes=None
     uid = rec.get("user_id")
     return {
         "tags_str": TAG_SEP.join(t for t in content_tags if t),
+        "tag_pairs_str": tag_pairs_str(content_tags),
         "author_str": author_token(uid, top_authors),
         "text_length": tl,
         "total_bookmarks": bm,
@@ -248,6 +251,17 @@ def _tag_tokenizer(s):
     return s.split(TAG_SEP)
 
 
+def tag_pairs_str(tags):
+    """内容标签的两两组合（无序对、去重），供"标签对"TF-IDF 特征使用。
+
+    TF-IDF 把每个标签当独立词，线性模型学不出"[催眠, 洗脑] 一起出现"这类
+    子题材组合信号；标签对把共现显式变成词。对内用 PAIR_SEP 连接、对间用
+    TAG_SEP 分隔，与 tags_str 共用同一 tokenizer。开关见 train.tag_pair_min_df。
+    """
+    ts = sorted(t for t in tags if t)
+    return TAG_SEP.join(f"{a}{PAIR_SEP}{b}" for a, b in combinations(ts, 2))
+
+
 def build_pipeline(train_cfg, numeric_only=False, taste_only=False):
     """构建特征管道。
 
@@ -279,9 +293,18 @@ def build_pipeline(train_cfg, numeric_only=False, taste_only=False):
         transformers = [
             ("tags", TfidfVectorizer(tokenizer=_tag_tokenizer, token_pattern=None, lowercase=False),
              "tags_str"),
-            ("author", CountVectorizer(tokenizer=_tag_tokenizer, token_pattern=None,
-                                       lowercase=False, binary=True), "author_str"),
         ]
+        # 标签对（共现）特征：把"[催眠, 洗脑] 一起出现"显式变成词。高维稀疏
+        # 易过拟合（与 caption_features 同类风险），min_df 收紧、0 = 关闭
+        pair_min_df = int(train_cfg.get("tag_pair_min_df", 0) or 0)
+        if pair_min_df > 0:
+            transformers.append(
+                ("tag_pairs", TfidfVectorizer(tokenizer=_tag_tokenizer, token_pattern=None,
+                                              lowercase=False, min_df=pair_min_df),
+                 "tag_pairs_str"))
+        transformers.append(
+            ("author", CountVectorizer(tokenizer=_tag_tokenizer, token_pattern=None,
+                                       lowercase=False, binary=True), "author_str"))
         # 简介 char n-gram 易过拟合（高维稀疏 + 样本少），做成可开关并默认收紧正则
         # （min_df 提高）。实测对时间切分 AUC 无增益，故默认关闭（与 settings 一致）
         if train_cfg.get("caption_features", False):
@@ -342,6 +365,9 @@ def _feature_names(prep, rows):
     for name, trans, cols in prep.transformers_:
         if name == "tags":
             names += [f"标签:{t}" for t in trans.get_feature_names_out()]
+        elif name == "tag_pairs":
+            names += [f"标签对:{t.replace(PAIR_SEP, '×')}"
+                      for t in trans.get_feature_names_out()]
         elif name == "author":
             for tok in trans.get_feature_names_out():
                 uid = tok.split("::", 1)[-1]

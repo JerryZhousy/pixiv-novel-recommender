@@ -101,6 +101,7 @@ cp config.example.yaml config.yaml       # Windows: copy config.example.yaml con
 | `train.time_decay_half_life_days` / `time_decay_min` | 样本权重的**时间衰减**：每过这么多年权重减半（默认 365 天），下限 `min_decay`（默认 0.2）；0 = 关闭 |
 | `train.non_content_tags` | 追加的非内容标签（元数据标记，语言/篇幅/原创等，内置表之外的补充）|
 | `train.model` | `two_tower`（默认，质量塔+口味塔）/ `logreg` / `lightgbm`（需 `pip install lightgbm`）|
+| `train.tag_pair_min_df` | 标签共现对特征：出现 ≥ N 次的标签对入模，捕捉"标签组合"信号；默认 0 关闭（实测当前库无增益），数据多了可试 5~10 |
 | `web.phpsessid` | 网页版 Cookie，启用阅读历史通道（Premium）与报告「稍后再看」，见「反馈闭环」|
 | `recommend.pages` | 每次运行拉多少页推荐流（每页约 30 部）|
 | `recommend.top_n` / `min_score` | 报告展示条数 / 分数阈值（0~1）|
@@ -125,6 +126,8 @@ cp config.example.yaml config.yaml       # Windows: copy config.example.yaml con
 > 学不出计数特征之间的交互，比值让"单位字数/单位浏览的收藏效率"成为可用信号（属质量塔）。
 > 作者收藏数（`author_likes`，该作者已被你收藏的部数）是"同作者加分"的连续版，
 > 与作者 one-hot 的"是不是高频作者"互补，且没有 top_authors 的硬截断（进口味塔）。
+> 标签共现对（`train.tag_pair_min_df`）把"[催眠, 洗脑] 一起出现"也显式变成词——
+> 高维稀疏易过拟合，默认关闭（实测无增益），开启后看时间切分 AUC 决定去留。
 >
 > **users入り 人气徽章**：`100users入り` 这类标签是社区收藏数阈值标记，不是内容描述
 > ——不进内容标签特征，阈值单独作为 `users_badge` 数值特征由模型自行学权重
