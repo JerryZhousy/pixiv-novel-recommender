@@ -11,3 +11,5 @@ __pycache__/
 # 编辑器/工具目录
 .idea/
 .zcode/
+# AI 助手的工作状态（记忆日志、scratch 脚本、界面评审截图），非仓库内容
+.workbuddy-ai/
