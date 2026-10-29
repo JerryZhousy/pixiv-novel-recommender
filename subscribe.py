@@ -160,7 +160,7 @@ def crawl_new(conn, client, cfg, tags, run_id=None):
 
 
 def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
-                           window_days=None):
+                           window_days=None, min_text_length=0):
     """给订阅候选打分，返回按分数降序、过滤屏蔽后的展示项。
 
     候选 = 窗口内（window_days 天前至今首次入库）且 label=NULL（你还没处理）的
@@ -171,6 +171,9 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
     window_days 限定"订阅新作"的时间范围（与抓取窗口一致），避免陈年旧作一直占位。
     max_items 限制展示数量（None/0 不限）；只有真正进入报告、且此前未记分的作品
     才记分（=已曝光），被截断的留待下次。
+
+    min_text_length：展示侧字数兜底（与入库过滤同口径，只卡单篇、系列豁免）——
+    入库过滤只挡新数据，规则上线前抓到的短篇仍躺在库里，这里再挡一次。
     """
     import json
 
@@ -181,8 +184,9 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
 
     sql = """SELECT n.*, (s.novel_id IS NOT NULL) AS scored
              FROM novels n LEFT JOIN scores s ON s.novel_id = n.novel_id
-             WHERE n.label_source = 'subscription' AND n.label IS NULL"""
-    params = []
+             WHERE n.label_source = 'subscription' AND n.label IS NULL
+               AND NOT (n.text_length > 0 AND n.text_length < ? AND n.is_series = 0)"""
+    params = [int(min_text_length or 0)]
     if window_days:
         since = (datetime.now().date()
                  - timedelta(days=int(window_days))).isoformat()
@@ -198,6 +202,7 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
                                    author_likes=db.author_like_counts(conn))
 
     items = []
+    pairs = []                                  # [(item, rec)] 供「命中」标签解释
     for rec, raw in zip(recs, probs):
         score = float(raw)
         tag_set = json.loads(rec["tags"]) if rec["tags"] else []
@@ -214,6 +219,7 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
         item["boosted"] = bool(matched_boost)
         item["scored"] = bool(rec.get("scored"))   # 内部标记：排序与记分判定用
         items.append(item)
+        pairs.append((item, rec))
 
     # 没展示过的排在前面（新作品先看），组内按分数；已展示未处理的随后补位
     items.sort(key=lambda i: (bool(i.get("scored")), -i["score"]))
@@ -228,10 +234,19 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
             db.record_score(conn, it["novel_id"], it["score"], it["blocked_by"])
     conn.commit()
 
-    pool_scores = [i["score"] for i in items]
+    # 分档按**实际展示的这批**算（items 已截到 max_items），与 recommend.py 保持一致
+    pool_scores = sorted((i["score"] for i in items), reverse=True)
     for it in items:
         it["tier"] = tier_for(it["score"], pool_scores)
-        better = sum(1 for x in pool_scores if x > it["score"])
-        it["beat_pct"] = int(round(100 * (len(pool_scores) - better) / len(pool_scores))) \
-            if pool_scores else 0
+    # 「命中」标签：与排序同一个模型、同一份特征，所以解释和顺序天然一致。
+    # 只解释真正会展示的那批（max_items 截断掉的没必要算）
+    shown_ids = {it["novel_id"] for it in items}
+    pairs = [(it, rec) for it, rec in pairs if it["novel_id"] in shown_ids]
+    try:
+        from recommend import attach_explanations
+        attach_explanations(model, pairs,
+                            series_likes=db.series_like_counts(conn),
+                            author_likes=db.author_like_counts(conn))
+    except Exception as e:                      # noqa: BLE001 —— 解释失败不影响报告
+        print(f"[提示] 订阅区块「命中」标签生成失败，已跳过：{e}")
     return items

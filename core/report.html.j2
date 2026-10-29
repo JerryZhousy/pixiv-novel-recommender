@@ -2,171 +2,80 @@
 <html lang="zh">
 <head>
 <meta charset="utf-8">
+<!-- 手机直接打开局域网根地址（而不是 /m）时，没有这一行会按 980px 缩放显示桌面版 -->
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Pixiv 小说推荐 · {{ generated_at }}</title>
+<!-- 内联 favicon：省掉每次打开都 404 的 /favicon.ico 请求 -->
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='88'>📚</text></svg>">
 <style>
-  body{font-family:"Segoe UI",system-ui,"Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#222}
-  .wrap{max-width:880px;margin:0 auto;padding:24px 16px 40px}
-  header h1{font-size:20px;margin:0 0 6px}
-  .meta{color:#666;font-size:13px;margin-bottom:18px;line-height:1.6}
-  /* content-visibility:auto 让屏幕外的卡片完全跳过布局/绘制（含窗口切回时的重栅格化），
-     contain-intrinsic-size 提供占位高度避免滚动条跳动；auto 会记住已渲染卡片的真实高度 */
-  .card{background:#fff;border-radius:10px;padding:14px 16px;margin-bottom:10px;
-        box-shadow:0 1px 3px rgba(0,0,0,.08);display:flex;gap:14px;align-items:flex-start;
-        content-visibility:auto;contain-intrinsic-size:auto 180px}
-  .rank{font-size:18px;font-weight:700;color:#98a1ad;width:34px;flex:none;text-align:right;padding-top:2px}
-  .main{flex:1;min-width:0}
-  .title{font-size:16px;font-weight:600;line-height:1.4}
-  .title a{color:#1a73e8;text-decoration:none}
-  .title a:hover{text-decoration:underline}
-  .badge{display:inline-block;font-size:11px;border-radius:3px;padding:1px 6px;margin-left:6px;vertical-align:2px;font-weight:400}
-  .badge.series{background:#e8f0fd;color:#1a56b8}
-  .badge.r18b{background:#fde8e8;color:#c0392b}
-  .badge.boost{background:#fff7e0;color:#b8860b}
-  .badge.source{background:#e9f7f1;color:#18794e}
-  .badge.explore{background:#f3e8fd;color:#6b5b95}
-  .fb{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
-  .fb button{white-space:nowrap}
-  .fb button{font-size:12px;border:1px solid #d8dde5;background:#fff;border-radius:6px;
-             padding:3px 10px;cursor:pointer;color:#556}
-  .fb button:hover{background:#f0f3f8}
-  .fb button.on-like{background:#e6f5e9;border-color:#7cc47f;color:#1a8837}
-  .fb button.on-dislike{background:#fdecec;border-color:#e08b8b;color:#c0392b}
-  .fb button.on-ni{background:#f1eef7;border-color:#b3a5d8;color:#6b5b95}
-  .fb button.on-mid{background:#f3f0e8;border-color:#c8b98a;color:#8a7433}
-  .fb button.on-bm{background:#e5f2fd;border-color:#7ab8e8;color:#0a6ebd}
-  .selbox{flex:none;margin-top:4px;width:16px;height:16px;cursor:pointer}
-  .batchbar{position:sticky;top:0;z-index:9;background:#fff;border-radius:10px;
-            padding:10px 14px;margin-bottom:14px;box-shadow:0 1px 4px rgba(0,0,0,.12);
-            display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px}
-  .batchbar button{font-size:13px;border:1px solid #d8dde5;background:#fff;border-radius:6px;
-                   padding:4px 10px;cursor:pointer;color:#445}
-  .batchbar button:hover{background:#f0f3f8}
-  .batchbar .cnt{color:#666;margin-left:auto}
-  /* 推荐 / 订阅标签 两个可切换页面（面板）：默认隐藏非当前面板 */
-  .tabs{display:flex;gap:8px;margin-bottom:12px}
-  .tab{font-size:14px;border:1px solid #d8dde5;background:#fff;border-radius:8px;
-       padding:8px 16px;cursor:pointer;color:#556}
-  .tab:hover{background:#f0f3f8}
-  .tab.active{background:#1a73e8;border-color:#1a73e8;color:#fff}
-  .tab .n{font-size:12px;opacity:.75;margin-left:3px}
-  .panel{display:none}
-  .panel.active{display:block}
-  h2.sub{font-size:16px;margin:22px 0 10px}
-  .by{font-size:13px;color:#666;margin:3px 0 6px}
-  .tags{margin:4px 0 6px;display:flex;flex-wrap:wrap;gap:6px}
-  .tag{font-size:12px;background:#eef1f6;border-radius:4px;padding:2px 8px;color:#445}
-  .tag.r18t{background:#fde8e8;color:#c0392b}
-  .tagmanage{font-size:11px;border:1px dashed #c3ccd8;background:#fff;border-radius:4px;
-             padding:2px 8px;cursor:pointer;color:#667;line-height:1.4}
-  .tagmanage:hover{background:#f0f3f8}
-  /* 标签管理弹窗：展示作品全部标签，多选后屏蔽/取消屏蔽 */
-  .tagmodal{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.45);
-            display:flex;align-items:center;justify-content:center;padding:16px}
-  .tagmodal[hidden]{display:none}
-  .tagmodal-box{background:#fff;border-radius:12px;width:min(560px,94vw);max-height:82vh;
-                display:flex;flex-direction:column;box-shadow:0 6px 30px rgba(0,0,0,.3)}
-  .tagmodal-head{display:flex;align-items:center;gap:10px;padding:14px 16px;
-                 border-bottom:1px solid #eef1f6;font-size:15px}
-  .tagmodal-head b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .tagmodal-head button{border:0;background:none;font-size:16px;cursor:pointer;color:#888}
-  .tagmodal-hint{padding:8px 16px;color:#888;font-size:12px;line-height:1.6}
-  .tagmodal-tags{padding:6px 16px 14px;overflow:auto;display:flex;flex-wrap:wrap;gap:8px}
-  .mtag{font-size:13px;border:1px solid #d8dde5;background:#fff;border-radius:6px;
-        padding:5px 10px;cursor:pointer;color:#445}
-  .mtag:hover{background:#f0f3f8}
-  .mtag.blocked{background:#fdecec;border-color:#e08b8b;color:#c0392b;text-decoration:line-through}
-  .mtag.sel{outline:2px solid #1a73e8;background:#e8f0fd;border-color:#1a73e8;color:#1a56b8}
-  .tagmodal-foot{display:flex;justify-content:flex-end;gap:10px;padding:12px 16px;
-                 border-top:1px solid #eef1f6}
-  .tagmodal-foot button{font-size:14px;border:1px solid #d8dde5;background:#fff;border-radius:8px;
-                        padding:8px 16px;cursor:pointer;color:#445}
-  .tagmodal-foot button.primary{background:#1a73e8;border-color:#1a73e8;color:#fff}
-  .stats{font-size:12px;color:#888}
-  .scorebox{width:150px;flex:none;text-align:right}
-  .tier{display:inline-block;font-size:14px;font-weight:700;border-radius:6px;padding:3px 10px}
-  .tier.t3{background:#e6f5e9;color:#1a8837}
-  .tier.t2{background:#e8f0fd;color:#1a56b8}
-  .tier.t1{background:#eef1f6;color:#8892a0}
-  .pct{font-size:11px;color:#98a1ad;margin-top:5px}
-  details{margin-top:18px;font-size:13px;color:#555;background:#fff;border-radius:10px;
-          padding:12px 16px;box-shadow:0 1px 3px rgba(0,0,0,.06)}
-  details li{margin:3px 0}
-  .empty{color:#888;background:#fff;border-radius:10px;padding:20px;text-align:center;
-         box-shadow:0 1px 3px rgba(0,0,0,.06)}
-  footer{margin-top:20px;font-size:12px;color:#999;line-height:1.6}
+{% include "report.css.j2" %}
 </style>
 </head>
 <body>
+{% from "_card.j2" import card %}
 <div class="wrap">
   <header>
-    <h1>📚 Pixiv 小说推荐报告</h1>
-    <div class="meta">
-      生成时间 {{ generated_at }} ｜ 模型留出集 AUC {{ auc }}{% if auc_detail %}（{{ auc_detail }}）{% endif %}<br>
-      本次新评分 {{ total_scored }} 部 ｜ 展示 {{ items|length }} 部 ｜ 订阅新作 {{ sub_items|length }} 部 ｜ 屏蔽 {{ blocked_items|length }} 部
+    <div class="head-top">
+      <h1>📚 Pixiv 小说推荐报告</h1>
+      <button type="button" class="sleepbtn" id="sleepbtn"
+              title="让这台电脑进入睡眠（倒计时 5 秒，可取消）">🌙 睡眠</button>
     </div>
+    <div class="head-stats">
+      <span>生成时间 {{ generated_at }}</span>
+      <span class="sep">|</span>
+      <span>本次新评分 {{ total_scored }} 部</span>
+      <span class="sep">|</span>
+      <span>展示 {{ items|length }} 部</span>
+      {% if sub_items %}<span class="sep">|</span><span>订阅新作 {{ sub_items|length }} 部</span>{% endif %}
+      <span class="sep">|</span>
+      <span>屏蔽 {{ blocked_items|length }} 部</span>
+    </div>
+    {# 模型指标是"开发期信息"，不是这次要做的决策：折起来，需要时再看 #}
+    <details class="model-info">
+      <summary>模型留出集 AUC {{ auc }}{% if auc_detail %}（{{ auc_detail }}）{% endif %}</summary>
+      <p>
+        时间切分评估：用较早 80% 的作品训练，在较晚 20% 上算 AUC，模拟"对新作品的排序能力"。
+        随机 CV 的分数会因时间/热度捷径虚高，不作为推荐质量的证明。<br>
+        分数由本地训练的口味模型生成，按本次展示的作品分位分档：前 20% 强推、前 50% 可看、其余略过。
+      </p>
+    </details>
   </header>
 
   {% set has_rec = items|length > 0 %}
   {% set has_sub = sub_items|length > 0 %}
+
   {% if has_rec and has_sub %}
-  <div class="tabs">
-    <button class="tab active" data-panel="rec">📖 推荐 <span class="n">{{ items|length }}</span></button>
-    <button class="tab" data-panel="sub">📬 订阅标签 <span class="n">{{ sub_items|length }}</span></button>
+  <div class="tabs" role="tablist">
+    <button class="tab active" role="tab" aria-selected="true" aria-controls="panel-rec"
+            data-panel="rec">📖 推荐 <span class="n">{{ items|length }}</span></button>
+    <button class="tab" role="tab" aria-selected="false" aria-controls="panel-sub"
+            data-panel="sub">📬 订阅标签 <span class="n">{{ sub_items|length }}</span></button>
   </div>
   {% endif %}
 
   {% if has_rec or has_sub %}
+  <div class="filterbar">
+    <input type="search" id="filter" autocomplete="off"
+           placeholder="筛选当前面板：标题 / 作者 / 标签" aria-label="筛选作品">
+    <span class="fcount" id="fcount"></span>
+  </div>
   <div class="batchbar">
-    <label style="cursor:pointer"><input type="checkbox" id="selall"> 全选</label>
+    <label><input type="checkbox" id="selall"> 全选</label>
+    <span class="bsep" aria-hidden="true"></span>
+    <button type="button" class="bbtn" data-batch="like" disabled>👍 喜欢</button>
+    <button type="button" class="bbtn" data-batch="mid" disabled>😐 一般</button>
+    <button type="button" class="bbtn" data-batch="dislike" disabled>👎 不喜欢</button>
+    <button type="button" class="bbtn" data-batch="not_interested" disabled>🚫 不感兴趣</button>
     <span class="cnt" id="selcount">已选 0 部</span>
-    <button onclick="sendBatch('like')">👍 喜欢</button>
-    <button onclick="sendBatch('mid')">😐 一般</button>
-    <button onclick="sendBatch('dislike')">👎 不喜欢</button>
-    <button onclick="sendBatch('not_interested')">🚫 不感兴趣</button>
   </div>
   {% endif %}
 
   {% if has_rec or not has_sub %}
   <div id="panel-rec" class="panel active">
   {% if has_rec %}
-    {% for it in items %}
-    <div class="card">
-      <input type="checkbox" class="selbox" data-id="{{ it.novel_id }}">
-      <div class="rank">{{ it.rank }}</div>
-      <div class="main">
-        <div class="title">
-          <a href="{{ it.url }}" target="_blank" rel="noopener" data-id="{{ it.novel_id }}" onclick="return openRead(this)">{{ it.title }}</a>
-          {% if it.is_series %}<span class="badge series">系列</span>{% endif %}
-          {% if it.r18 %}<span class="badge r18b">R-18</span>{% endif %}
-          {% if it.source_badge %}<span class="badge source">{{ it.source_badge }}</span>{% endif %}
-          {% if it.explore %}<span class="badge explore">🧪 探索</span>{% endif %}
-          {% if it.boosted %}<span class="badge boost">★ 高价值：{{ it.boost_tags|join('、') }}</span>{% endif %}
-        </div>
-        <div class="by">作者：{{ it.author }}</div>
-        <div class="tags">
-          {% for t in it.tags %}<span class="tag {{ 'r18t' if t in ('R-18','R-18G') }}">{{ t }}</span>{% endfor %}
-          <button type="button" class="tagmanage" onclick="openTagModal(this)">🏷 屏蔽标签</button>
-        </div>
-        <div class="stats">
-          {{ it.text_length }} 字 ｜ 收藏 {{ it.total_bookmarks }} ｜ 浏览 {{ it.total_view }}
-          {% if it.series_title %} ｜ 系列《{{ it.series_title }}》{% endif %}
-        </div>
-      </div>
-      <div class="scorebox">
-        {% if it.tier == '强推' %}<span class="tier t3">强推</span>
-        {% elif it.tier == '可看' %}<span class="tier t2">可看</span>
-        {% else %}<span class="tier t1">略过</span>{% endif %}
-        <div class="pct">优于本次 {{ it.beat_pct }}% 候选</div>
-        <div class="fb">
-          <button data-id="{{ it.novel_id }}" onclick="sendLater(this)">🔖 稍后再看</button>
-          <button data-id="{{ it.novel_id }}" data-v="like" onclick="sendFb(this)">👍 喜欢</button>
-          <button data-id="{{ it.novel_id }}" data-v="mid" onclick="sendFb(this)">😐 一般</button>
-          <button data-id="{{ it.novel_id }}" data-v="dislike" onclick="sendFb(this)">👎 不喜欢</button>
-          <button data-id="{{ it.novel_id }}" data-v="not_interested" onclick="sendFb(this)">🚫 不感兴趣</button>
-        </div>
-      </div>
-    </div>
-    {% endfor %}
+    {% for it in items %}{{ card(it, mobile=False) }}{% endfor %}
+    <div class="empty filter-empty" hidden>没有匹配的作品——换个关键词，或清空筛选。</div>
   {% else %}
     <div class="empty">本次没有符合条件的新作品（可能都被过滤/屏蔽，或推荐流已全部评分过）。</div>
   {% endif %}
@@ -175,41 +84,9 @@
 
   {% if has_sub %}
   <div id="panel-sub" class="panel{% if not has_rec %} active{% endif %}">
-  {% if not has_rec %}<h2 class="sub">📬 订阅标签新作（{{ sub_items|length }}）</h2>{% endif %}
-  {% for it in sub_items %}
-  <div class="card">
-    <input type="checkbox" class="selbox" data-id="{{ it.novel_id }}">
-    <div class="main">
-      <div class="title">
-        <a href="{{ it.url }}" target="_blank" rel="noopener" data-id="{{ it.novel_id }}" onclick="return openRead(this)">{{ it.title }}</a>
-        {% if it.is_series %}<span class="badge series">系列</span>{% endif %}
-        {% if it.r18 %}<span class="badge r18b">R-18</span>{% endif %}
-        {% if it.boosted %}<span class="badge boost">★ 高价值：{{ it.boost_tags|join('、') }}</span>{% endif %}
-      </div>
-      <div class="by">作者：{{ it.author }}</div>
-      <div class="tags">
-        {% for t in it.tags %}<span class="tag {{ 'r18t' if t in ('R-18','R-18G') }}">{{ t }}</span>{% endfor %}
-        <button type="button" class="tagmanage" onclick="openTagModal(this)">🏷 屏蔽标签</button>
-      </div>
-      <div class="stats">
-        {{ it.text_length }} 字 ｜ 收藏 {{ it.total_bookmarks }} ｜ 浏览 {{ it.total_view }}
-      </div>
-    </div>
-    <div class="scorebox">
-      {% if it.tier == '强推' %}<span class="tier t3">强推</span>
-      {% elif it.tier == '可看' %}<span class="tier t2">可看</span>
-      {% else %}<span class="tier t1">略过</span>{% endif %}
-      <div class="pct">优于订阅内 {{ it.beat_pct }}% 候选</div>
-      <div class="fb">
-        <button data-id="{{ it.novel_id }}" onclick="sendLater(this)">🔖</button>
-        <button data-id="{{ it.novel_id }}" data-v="like" onclick="sendFb(this)">👍</button>
-        <button data-id="{{ it.novel_id }}" data-v="mid" onclick="sendFb(this)">😐</button>
-        <button data-id="{{ it.novel_id }}" data-v="dislike" onclick="sendFb(this)">👎</button>
-        <button data-id="{{ it.novel_id }}" data-v="not_interested" onclick="sendFb(this)">🚫</button>
-      </div>
-    </div>
-  </div>
-  {% endfor %}
+    <h2 class="sub{% if has_rec %} sr-only{% endif %}">📬 订阅标签新作（{{ sub_items|length }}）</h2>
+    {% for it in sub_items %}{{ card(it, mobile=False, show_rank=False) }}{% endfor %}
+    <div class="empty filter-empty" hidden>没有匹配的作品——换个关键词，或清空筛选。</div>
   </div>
   {% endif %}
 
@@ -226,25 +103,24 @@
   {% endif %}
 
   <footer>
-    分数由本地训练的口味模型生成，仅供参考。屏蔽标签可在 config.yaml 的 blocked_tags
-    或卡片上的「🏷 屏蔽标签」按钮调整（后者写入 data/blocked_tags.yaml）。<br>
-    👍 喜欢 / 😐 一般 / 👎 不喜欢 / 🚫 不感兴趣 打分会直接成为训练样本
-    （需通过 python recommend.py / server.py 打开的本地页面操作）。<br>
-    🔖 稍后再看会把作品加入 pixiv「标记」（官方稍后再读，非书签），
-    不直接成为训练样本；读完喜欢请收藏或点 👍。使用前需在 config.yaml
-    配置 web.phpsessid（见 README）。<br>
-    所有数据仅保存在本机 data/ 目录。<br>
-    🧪 探索位是模型拿不准的中游作品（候选池 30%~70% 分位），刻意展示来收集反馈，
-    多用 👍/👎 教它。<br>
+    分数由本地训练的口味模型生成，仅供参考。「命中」是模型对这部作品贡献最大的标签
+    （标签行里带蓝底的那几个），用来解释"为什么推给你"。<br>
+    👍 喜欢 / 😐 一般 / 👎 不喜欢 / 🚫 不感兴趣 会直接成为训练样本；点错了可在 6 秒内撤销。
+    快捷键：<b>J</b>/<b>K</b> 移动、<b>1</b>–<b>4</b> 打分、<b>B</b> 稍后再看、<b>X</b> 勾选。<br>
+    🔖 稍后再看会把作品加入 pixiv「标记」（官方稍后再读，非书签），不直接成为训练样本；
+    读完喜欢请收藏或点 👍。使用前需在 config.yaml 配置 web.phpsessid（见 README）。<br>
+    屏蔽标签可在 config.yaml 的 blocked_tags 或卡片上的「🏷 屏蔽标签」按钮调整
+    （后者写入 data/blocked_tags.yaml）。所有数据仅保存在本机 data/ 目录。<br>
     <a id="moblink" href="/m">📱 手机版打分页面</a>（同一份报告，适合手机屏幕的布局）
   </footer>
 </div>
 
-<div id="tagmodal" class="tagmodal" hidden>
+<div id="tagmodal" class="tagmodal" role="dialog" aria-modal="true"
+     aria-labelledby="tagmodal-title" hidden>
   <div class="tagmodal-box">
     <div class="tagmodal-head">
       <b id="tagmodal-title">标签</b>
-      <button type="button" onclick="closeTagModal()" title="关闭">✕</button>
+      <button type="button" onclick="closeTagModal()" title="关闭（Esc）" aria-label="关闭">✕</button>
     </div>
     <div class="tagmodal-hint">点选标签后点「屏蔽选中」；已屏蔽（红色删除线）的标签再点选可取消屏蔽。下次 recommend.py 生效。</div>
     <div id="tagmodal-tags" class="tagmodal-tags"></div>
@@ -254,6 +130,12 @@
     </div>
   </div>
 </div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden>
+  <span id="toast-msg"></span>
+  <button type="button" id="toast-undo" hidden>撤销</button>
+</div>
+
 <script>
 {% include "report.script.j2" %}
 </script>

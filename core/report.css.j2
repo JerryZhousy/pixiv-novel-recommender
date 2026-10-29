@@ -1,0 +1,300 @@
+/* 报告页共用样式：电脑版（report.html.j2）与手机版（report.mobile.html.j2）
+   都 include 这一份。两版的差别只有三处，靠 body.m 覆盖：
+     1) 批量操作栏：电脑版 sticky 顶部 / 手机版 fixed 底部（拇指可达）
+     2) 触摸目标尺寸：--seg-h / --icon 变量
+     3) 页面留白：手机版给底栏留 96px
+   卡片本身是同一份 markup（core/_card.j2），所以两个面板、两种设备不会长歪。 */
+
+:root{
+  color-scheme: light dark;
+  --bg:#f4f6f9; --surface:#fff; --surface-2:#fafbfc;
+  --ink:#16202b; --ink-2:#5b6673; --ink-3:#6b7480;
+  --line:#e4e8ef; --line-2:#eef1f6;
+  --accent:#1a73e8; --accent-ink:#1a56b8; --accent-soft:#eaf1fe;
+  --ok:#0f7b3f; --ok-soft:#e7f6ec;
+  --warn:#8a6a10; --warn-soft:#fdf4dc;
+  --bad:#b0322a; --bad-soft:#fdeceb;
+  --radius:12px;
+  --shadow:0 1px 2px rgba(16,32,54,.06), 0 1px 3px rgba(16,32,54,.04);
+  --seg-h:30px; --icon:30px; --card-pad:13px 15px 11px;
+}
+/* 深色：报告多半在晚上读，纯白卡片在暗环境里刺眼。
+   只换 token，卡片/标签/按钮的规则一行都不用改。 */
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#12161c; --surface:#1a1f27; --surface-2:#161b22;
+    --ink:#e6ebf2; --ink-2:#a7b2c0; --ink-3:#8d99a8;
+    --line:#2b323c; --line-2:#242b34;
+    --accent:#7aaeff; --accent-ink:#a8c8ff; --accent-soft:#1e2a3d;
+    --ok:#5fcf8a; --ok-soft:#16281f;
+    --warn:#e0b64a; --warn-soft:#2a2413;
+    --bad:#f08a80; --bad-soft:#2e1a18;
+    --shadow:0 1px 2px rgba(0,0,0,.4);
+  }
+  /* 深色下 --accent 是**浅**蓝，白字压在上面只有 1.9:1。
+     实心蓝底的按钮改用深色字——这类覆盖要放在文件末尾（同特异性靠顺序胜出）。 */
+}
+
+*{box-sizing:border-box}
+body{
+  margin:0; background:var(--bg); color:var(--ink);
+  font:14px/1.55 "Segoe UI",system-ui,-apple-system,"Microsoft YaHei","PingFang SC",sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+button{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;
+         clip:rect(0 0 0 0);white-space:nowrap;border:0}
+
+.wrap{max-width:880px;margin:0 auto;padding:24px 16px 40px}
+header h1{font-size:20px;margin:0 0 8px;letter-spacing:-.01em}
+.head-stats{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:13px;color:var(--ink-2);
+            margin-bottom:14px;line-height:1.6}
+.head-stats b{font-weight:600;color:var(--ink)}
+.head-stats .sep{color:var(--line);align-self:center}
+
+/* ---------- 睡眠按钮 ----------
+   手机版躺在被窝里打完分，顺手把电脑关掉（比起身去按电源键舒服）。
+   放在标题右侧，倒计时期间把按钮置灰，避免连点。 */
+.head-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.head-top h1{flex:1;min-width:0}
+.sleepbtn{flex:none;font-size:12.5px;line-height:1;border:1px solid var(--line);
+          background:var(--surface);color:var(--ink-2);border-radius:999px;
+          padding:7px 13px;cursor:pointer;white-space:nowrap;box-shadow:var(--shadow)}
+.sleepbtn:hover{border-color:var(--ink-3);background:var(--surface-2)}
+.sleepbtn[aria-busy="true"]{opacity:.5;cursor:progress}
+.sleepbtn[hidden]{display:none}
+.model-info{margin:0 0 4px;padding:0;border:0;background:none;
+            font-size:12px;color:var(--ink-3)}
+.model-info summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:5px}
+.model-info summary::-webkit-details-marker{display:none}
+.model-info summary::before{content:"▸";font-size:10px;transition:transform .15s}
+.model-info[open] summary::before{transform:rotate(90deg)}
+.model-info p{margin:6px 0 0;line-height:1.7}
+
+/* ---------- 面板切换 ---------- */
+.tabs{display:flex;gap:8px;margin:16px 0 12px}
+.tab{flex:0 0 auto;font-size:14px;font-weight:600;border:1px solid var(--line);
+     background:var(--surface);border-radius:9px;padding:8px 16px;cursor:pointer;color:var(--ink-2)}
+.tab:hover{background:var(--surface-2)}
+.tab.active{background:var(--accent);border-color:var(--accent);color:#fff}
+.tab .n{font-size:12px;opacity:.8;margin-left:4px;font-weight:400}
+.panel{display:none}
+.panel.active{display:block}
+h2.sub{font-size:15px;margin:20px 0 10px;color:var(--ink-2);font-weight:600}
+
+/* ---------- 筛选 ---------- */
+.filterbar{display:flex;align-items:center;gap:10px;margin:0 0 12px}
+.filterbar input{
+  flex:1;min-width:0;font-size:13px;padding:7px 11px;border:1px solid var(--line);
+  border-radius:8px;background:var(--surface);color:var(--ink);
+}
+.filterbar input::placeholder{color:var(--ink-3)}
+.filterbar .fcount{font-size:12px;color:var(--ink-3);white-space:nowrap}
+
+/* ---------- 批量操作栏 ---------- */
+.batchbar{position:sticky;top:0;z-index:9;background:var(--surface);border:1px solid var(--line);
+          border-radius:11px;padding:9px 12px;margin-bottom:12px;box-shadow:var(--shadow);
+          display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px}
+.batchbar label{display:flex;align-items:center;gap:6px;cursor:pointer;color:var(--ink-2)}
+.batchbar input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent)}
+.batchbar .cnt{color:var(--ink-3);margin-left:auto;font-size:12px;font-variant-numeric:tabular-nums}
+.batchbar .bsep{width:1px;height:18px;background:var(--line);margin:0 2px}
+.bbtn{font-size:13px;border:1px solid var(--line);background:var(--surface);border-radius:8px;
+      padding:4px 10px;cursor:pointer;color:var(--ink-2);white-space:nowrap}
+.bbtn:hover:not(:disabled){background:var(--surface-2);border-color:var(--ink-3)}
+.bbtn:disabled{opacity:.45;cursor:not-allowed}
+
+/* ---------- 卡片 ---------- */
+.card{
+  position:relative;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
+  padding:var(--card-pad);margin-bottom:10px;box-shadow:var(--shadow);
+  /* 350 张卡：屏幕外的卡完全跳过布局/绘制；auto 记住已渲染卡片的真实高度，
+     滚动条不会因为占位高度和真实高度不一致而跳 */
+  content-visibility:auto;contain-intrinsic-size:auto 150px;
+  transition:border-color .15s, box-shadow .15s;
+}
+.card.kb{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
+.card[hidden]{display:none}
+
+.card-top{display:flex;gap:9px;align-items:flex-start}
+.selbox{flex:none;margin:3px 0 0;width:15px;height:15px;accent-color:var(--accent);cursor:pointer}
+.rank{flex:none;width:20px;text-align:right;padding-top:2px;font-size:12px;font-weight:700;
+      color:var(--ink-3);font-variant-numeric:tabular-nums}
+.card-head{flex:1;min-width:0}
+.title{display:block;font-size:15px;font-weight:600;line-height:1.45;color:var(--ink);
+       overflow-wrap:anywhere}
+.title:hover{color:var(--accent);text-decoration:none}
+.meta{display:flex;flex-wrap:wrap;align-items:center;gap:0 6px;margin-top:3px;
+      font-size:12px;color:var(--ink-2)}
+.meta .dot{color:var(--ink-3);opacity:.5}
+.meta .num{font-variant-numeric:tabular-nums}
+.meta .r18{color:var(--bad);font-weight:600}
+.meta .src{color:var(--ok)}
+.meta .explore{color:var(--accent-ink)}
+.tier{flex:none;margin-top:1px;font-size:12px;font-weight:700;border-radius:999px;padding:3px 10px}
+.tier.t3{background:var(--ok-soft);color:var(--ok)}
+.tier.t2{background:var(--accent-soft);color:var(--accent-ink)}
+.tier.t1{background:var(--surface-2);color:var(--ink-3);border:1px solid var(--line)}
+
+.tags{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}
+.tags-label{flex:none;font-size:11px;font-weight:600;color:var(--ink-3);letter-spacing:.02em}
+.tags-sep{flex:none;width:1px;height:13px;background:var(--line);margin:0 1px}
+.tag{font-size:12px;line-height:1.5;background:var(--surface-2);border:1px solid var(--line);
+     border-radius:5px;padding:1px 7px;color:var(--ink-2)}
+/* 顺序有意义：命中（蓝）优先级高于高价值（金）——一个标签两重身份时，
+   "模型认为它像你的口味"比"你给它加过权"更该被一眼看到 */
+.tag--boost{color:var(--warn);border-color:transparent;background:var(--warn-soft)}
+.tag--hit{background:var(--accent-soft);border-color:transparent;color:var(--accent-ink);font-weight:500}
+.tag-more{font-size:12px;line-height:1.5;background:var(--surface);border:1px solid var(--line);
+          border-radius:5px;padding:1px 8px;color:var(--ink-2);cursor:pointer}
+.tag-more:hover{background:var(--surface-2)}
+
+.act{display:flex;align-items:center;gap:8px;margin-top:9px;padding-top:8px;
+     border-top:1px solid var(--line-2)}
+/* 四档评分是互斥的（严重度只升不降，本质上"选一个"），所以做成一个分段控件，
+   而不是四个并列按钮——同时把卡片高度从 4 行按钮压回 1 行 */
+.seg{display:flex;flex:1;min-width:0;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+.seg button{
+  flex:1;min-width:0;min-height:var(--seg-h);border:0;border-right:1px solid var(--line-2);
+  background:var(--surface);color:var(--ink-2);font-size:12.5px;cursor:pointer;
+  padding:0 4px;white-space:nowrap;display:flex;align-items:center;justify-content:center;gap:4px;
+  transition:background .12s,color .12s;
+}
+.seg button:last-child{border-right:0}
+.seg button:hover{background:var(--surface-2);color:var(--ink)}
+.seg button[aria-pressed=true]{font-weight:600}
+.seg button[data-v=like][aria-pressed=true]{background:var(--ok-soft);color:var(--ok)}
+.seg button[data-v=mid][aria-pressed=true]{background:var(--warn-soft);color:var(--warn)}
+.seg button[data-v=dislike][aria-pressed=true]{background:var(--bad-soft);color:var(--bad)}
+.seg button[data-v=not_interested][aria-pressed=true]{background:var(--surface-2);color:var(--ink)}
+.tools{display:flex;gap:6px;flex:none}
+.iconbtn{width:var(--icon);height:var(--icon);display:grid;place-items:center;padding:0;
+         border:1px solid var(--line);border-radius:8px;background:var(--surface);cursor:pointer;
+         font-size:13px;line-height:1;color:var(--ink-2);
+         font-family:"Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",system-ui,sans-serif}
+.iconbtn:hover{background:var(--surface-2);border-color:var(--ink-3)}
+.iconbtn[aria-pressed=true]{background:var(--accent-soft);border-color:transparent;color:var(--accent-ink)}
+
+/* 已打分：卡片折叠成一行，给"还没处理"的作品让出视野；6 秒内可撤销 */
+.card-done{display:none;align-items:center;gap:10px;font-size:13px;color:var(--ink-2)}
+.card-done .ok{flex:none;color:var(--ok);font-weight:600}
+.card-done .done-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;
+                       white-space:nowrap;color:var(--ink-3);font-size:12.5px}
+.card-done .linkbtn{flex:none;border:0;background:none;padding:0;color:var(--accent);
+                    cursor:pointer;font-size:12.5px;text-decoration:underline}
+.card.done{padding-top:11px;padding-bottom:11px;background:var(--surface-2);border-style:dashed}
+.card.done .card-body{display:none}
+.card.done .card-done{display:flex}
+
+/* ---------- 折叠区 / 空状态 / 页脚 ---------- */
+/* 被屏蔽明细用的是裸 details 元素（测试与文档都按这个标签切分正文），
+   模型指标那一个是 details.model-info，靠下面的类规则覆盖 */
+details{margin-top:18px;font-size:13px;color:var(--ink-2);background:var(--surface);
+        border:1px solid var(--line);border-radius:var(--radius);padding:12px 15px}
+details summary{cursor:pointer;color:var(--ink-2)}
+details ul{margin:8px 0 0;padding-left:20px}
+details li{margin:4px 0;line-height:1.6}
+.empty{color:var(--ink-3);background:var(--surface);border:1px solid var(--line);
+       border-radius:var(--radius);padding:22px;text-align:center}
+footer{margin-top:20px;font-size:12px;color:var(--ink-3);line-height:1.8}
+footer a{color:var(--accent)}
+
+/* ---------- 标签弹窗 ---------- */
+.tagmodal{position:fixed;inset:0;z-index:50;background:rgba(10,16,24,.5);
+          display:flex;align-items:center;justify-content:center;padding:16px}
+.tagmodal[hidden]{display:none}
+.tagmodal-box{background:var(--surface);border-radius:14px;width:min(560px,94vw);max-height:82vh;
+              display:flex;flex-direction:column;box-shadow:0 8px 34px rgba(0,0,0,.3)}
+.tagmodal-head{display:flex;align-items:center;gap:10px;padding:14px 16px;
+               border-bottom:1px solid var(--line-2);font-size:15px}
+.tagmodal-head b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tagmodal-head button{border:0;background:none;font-size:16px;cursor:pointer;color:var(--ink-3)}
+.tagmodal-hint{padding:8px 16px;color:var(--ink-3);font-size:12px;line-height:1.6}
+.tagmodal-tags{padding:6px 16px 14px;overflow:auto;display:flex;flex-wrap:wrap;gap:8px}
+.mtag{font-size:13px;border:1px solid var(--line);background:var(--surface);border-radius:7px;
+      padding:5px 10px;cursor:pointer;color:var(--ink-2)}
+.mtag:hover{background:var(--surface-2)}
+.mtag.blocked{background:var(--bad-soft);border-color:transparent;color:var(--bad);text-decoration:line-through}
+.mtag.sel{outline:2px solid var(--accent);outline-offset:-2px;background:var(--accent-soft);
+          color:var(--accent-ink)}
+.tagmodal-foot{display:flex;justify-content:flex-end;gap:10px;padding:12px 16px;
+               border-top:1px solid var(--line-2)}
+.tagmodal-foot button{font-size:14px;border:1px solid var(--line);background:var(--surface);
+                      border-radius:8px;padding:8px 16px;cursor:pointer;color:var(--ink-2)}
+.tagmodal-foot button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+
+/* ---------- 提示条（替代 alert） ---------- */
+.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,16px);opacity:0;
+       pointer-events:none;display:flex;align-items:center;gap:14px;max-width:calc(100vw - 32px);
+       background:#1f2933;color:#fff;border-radius:10px;padding:11px 16px;font-size:13px;
+       box-shadow:0 8px 28px rgba(0,0,0,.3);transition:opacity .18s,transform .18s;z-index:60}
+.toast.on{opacity:1;transform:translate(-50%,0);pointer-events:auto}
+.toast button{border:0;background:none;color:#8ab4f8;font-weight:600;font-size:13px;
+              cursor:pointer;padding:0;white-space:nowrap}
+.toast[hidden]{display:none}
+
+/* ---------- 手机版 ---------- */
+body.m{--seg-h:44px; --icon:38px; --card-pad:12px 13px 10px;
+       padding-bottom:96px;padding-bottom:calc(96px + env(safe-area-inset-bottom));
+       font-size:15px}
+body.m .wrap{max-width:640px;padding:14px 12px 8px}
+body.m header h1{font-size:19px}
+body.m .sleepbtn{min-height:38px;padding:0 15px;font-size:13.5px}
+body.m .title{font-size:16px}
+body.m .tab{flex:1;text-align:center;padding:10px}
+body.m .selbox{width:22px;height:22px;margin-top:1px}
+body.m .rank{display:none}
+body.m .batchbar{position:fixed;left:0;right:0;bottom:0;top:auto;margin:0;border-radius:0;
+                 border:0;border-top:1px solid var(--line);padding:8px 12px;
+                 padding-bottom:calc(8px + env(safe-area-inset-bottom));
+                 box-shadow:0 -2px 12px rgba(0,0,0,.14);
+                 /* 两行网格：第一行 全选 + 计数，第二行 四个档位等宽。
+                    用显式 grid-area 摆放——自动流会把按钮塞进第一行剩下的格子里。 */
+                 display:grid;grid-template-columns:repeat(4,1fr);gap:7px}
+body.m .batchbar label{grid-area:1/1/2/3}
+body.m .batchbar .cnt{grid-area:1/3/2/5;margin:0;text-align:right;align-self:center}
+body.m .batchbar [data-batch="like"]{grid-area:2/1/3/2}
+body.m .batchbar [data-batch="mid"]{grid-area:2/2/3/3}
+body.m .batchbar [data-batch="dislike"]{grid-area:2/3/3/4}
+body.m .batchbar [data-batch="not_interested"]{grid-area:2/4/3/5}
+body.m .batchbar .bsep{display:none}
+body.m .bbtn{min-height:42px;border-radius:9px;font-size:13.5px;padding:0 4px}
+body.m .toast{bottom:calc(96px + env(safe-area-inset-bottom))}
+body.m .seg button{font-size:12px}
+
+/* 窄屏（电脑版页面在手机上打开）：把触摸目标放大到可点尺寸。
+   报告根地址现在带 viewport meta，手机上不会再是缩小的桌面版。 */
+@media (max-width:560px){
+  :root{--seg-h:42px; --icon:36px}
+  .wrap{padding:16px 12px 32px}
+  .rank{display:none}
+  .batchbar{position:static}
+}
+/* 极窄（<400px）：emoji 让位给文字，四个档位才不会挤成两行 */
+@media (max-width:400px){
+  .seg button .emo{display:none}
+}
+
+/* ---------- 打印 ---------- */
+@media print{
+  body{background:#fff}
+  .batchbar,.filterbar,.tabs,.act,.tagmodal,.toast,.iconbtn,.sleepbtn{display:none !important}
+  /* 打印时没有"视口"，content-visibility:auto 的卡片可能整片不渲染、
+     或者按 contain-intrinsic-size 的占位高度排版。全部强制可见。 */
+  .card{content-visibility:visible !important;contain-intrinsic-size:auto;
+        break-inside:avoid;box-shadow:none;border-color:#ddd}
+  a{color:#000;text-decoration:none}
+  footer{color:#666}
+}
+
+/* ---------- 深色模式的组件级覆盖 ----------
+   必须放在最后：与基础规则同特异性，靠"后出现"胜出。
+   浅色主题下 --accent 是深蓝、白字没问题；深色主题下它是浅蓝，白字会掉到 1.9:1。 */
+@media (prefers-color-scheme: dark){
+  .tab.active,.tagmodal-foot button.primary{color:#0b1220}
+  .toast{background:#2b323c;color:#e6ebf2}
+  .toast button{color:#8ab4f8}
+}

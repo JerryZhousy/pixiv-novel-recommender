@@ -44,6 +44,13 @@ def _norm_novel(item):
                 tags.append({"name": name})
         elif t:
             tags.append({"name": str(t)})
+    # 系列信息：网页 ajax 不一定给，给了就带上——字数过滤对系列作品豁免
+    # （见 langfilter.keep_novel），没有 series 字段时只能当单篇处理
+    series = None
+    sid = item.get("seriesId") or item.get("series_id")
+    stitle = item.get("seriesTitle") or item.get("series_title") or ""
+    if sid or stitle:
+        series = {"id": sid, "title": stitle}
     return {
         "id": int(item["id"]),
         "title": item.get("title") or item.get("name") or "",
@@ -54,7 +61,7 @@ def _norm_novel(item):
         "text_length": item.get("text_length") or item.get("textLength") or 0,
         "total_bookmarks": item.get("total_bookmarks") or 0,
         "total_view": item.get("total_view") or 0,
-        "series": None,
+        "series": series,
         "create_date": item.get("create_date") or item.get("createDate") or "",
         "is_bookmarked": bool(item.get("is_bookmarked") or item.get("isBookmarked")),
     }

@@ -8,11 +8,15 @@
   POST /api/feedback      → {"novel_id": 123, "verdict": "..."}
                             verdict: like|mid|dislike|not_interested
                             👍 正样本 / 😐 弱正样本 / 👎 强负样本 / 🚫 弱负样本
+                            返回 {"undo": "<token>"}，6 秒内可 POST /api/undo 撤销
   POST /api/feedback_batch→ {"ids": [123...], "verdict": "..."} 批量打分
+  POST /api/undo          → {"token": "..."} 撤销一次打分（把 label/label_source 还原）
   POST /api/impression    → {"ids": [123...], "password": "..."} 浏览器插件上报"看到过"的作品
   POST /api/read_later    → {"novel_id": 123} 🔖 稍后再看：加入 pixiv 标记(marker)
   POST /api/tag_block     → {"add": ["标签"], "remove": ["标签"]} 增删标签屏蔽名单
                             （写 data/blocked_tags.yaml，与 config 的 blocked_tags 合并生效）
+  POST /api/sleep         → {"delay": 2} 让**跑服务器的这台电脑**进入睡眠（报告页
+                            「🌙 睡眠」按钮用：躺床上打完分顺手关电脑）；delay 0–60 秒
   GET  /health            → 存活检查（无需登录）
 
 访问控制：页面和接口都要登录。密码取自 config.yaml 的 output.password；留空则首次
@@ -27,6 +31,7 @@ http://<电脑IP>:<端口>/m 远程打分（启动输出附扫码二维码，并
 
 用法：python server.py 常驻；或由 recommend.py 在生成报告后自动启动。
 """
+import collections
 import html
 import io
 import json
@@ -34,12 +39,13 @@ import os
 import secrets
 import sys
 import threading
+import time
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from core import blocklist, db, pixiv_client, settings, web_client
+from core import blocklist, db, pixiv_client, settings, sleep, web_client
 
 
 # 「稍后再看」走网页版 rpc_marker.php（官方唯一存活的小说标记写接口；
@@ -86,6 +92,58 @@ def _marker_novel(novel_id):
 # 请求体上限：接口的合法负载（批量打分/曝光的 id 列表）远小于此；
 # 不设上限时，局域网内任意设备发一个超大 Content-Length 就能把进程内存吃满
 MAX_BODY = 1_048_576
+
+
+# 撤销栈：打分前先快照 label/label_source，撤销时原样写回。
+# 只存内存（单用户、6 秒窗口），重启即失效——撤销是"手滑兜底"，不是编辑历史。
+_UNDO_MAX = 100
+_undo_lock = threading.Lock()
+_undo_stack = collections.OrderedDict()      # token -> [(novel_id, label, source)]
+_UNDO_TTL_SECONDS = 300                      # 远超前端 6 秒窗口，只为防内存堆积
+
+
+def _push_undo(snapshots):
+    """登记一次可撤销的打分，返回 token。超量/过期条目顺手清掉。"""
+    token = secrets.token_urlsafe(9)
+    now = time.time()
+    with _undo_lock:
+        _undo_stack[token] = (now, snapshots)
+        while len(_undo_stack) > _UNDO_MAX:
+            _undo_stack.popitem(last=False)
+        for t, (ts, _) in list(_undo_stack.items()):
+            if now - ts > _UNDO_TTL_SECONDS:
+                _undo_stack.pop(t, None)
+    return token
+
+
+def _pop_undo(token):
+    """取出并删除 token 对应的快照；无效/过期返回 None。"""
+    if not token:
+        return None
+    with _undo_lock:
+        item = _undo_stack.pop(token, None)
+    if item is None:
+        return None
+    ts, snapshots = item
+    if time.time() - ts > _UNDO_TTL_SECONDS:
+        return None
+    return snapshots
+
+
+# 睡眠请求：SetSuspendState 会阻塞到机器被唤醒，所以只能扔进后台线程；
+# 前端给的 delay 用来让这条 HTTP 响应先写回浏览器（不然手机只会看到"网络错误"）。
+_SLEEP_MAX_DELAY = 60.0
+
+
+def _sleep_after(delay):
+    """延迟 delay 秒后让本机睡眠（后台线程里跑）。"""
+    if delay > 0:
+        time.sleep(delay)
+    ok, detail = sleep.sleep_now()
+    if ok:
+        print("[反馈服务器] 电脑已进入睡眠（唤醒后按任意键/电源键继续）")
+    else:
+        print(f"[反馈服务器] 睡眠失败：{detail}")
 
 
 def _load_password():
@@ -448,6 +506,24 @@ def make_server(port=None, db_path=None, report_path=None):
                 self._json({"ok": True, "blocked_tags": tags})
                 return
 
+            # 🌙 睡眠（报告页右上角按钮）：让跑服务器的这台电脑睡下去。
+            # 同样不需要数据库——库被占用（train.py 正在写）时也得能关电脑。
+            if u.path == "/api/sleep":
+                if not sleep.available():
+                    self._json({"error": sleep.unavailable_reason()}, 501)
+                    return
+                try:
+                    delay = float(body.get("delay") or 0)
+                except (TypeError, ValueError):
+                    delay = 0.0
+                # 夹到 0–60 秒：前端只用 2 秒（够响应写回），但别让一个离谱的值
+                # 变成"两小时后电脑突然睡过去"
+                delay = min(max(delay, 0.0), _SLEEP_MAX_DELAY)
+                threading.Thread(target=_sleep_after, args=(delay,),
+                                 daemon=True).start()
+                self._json({"ok": True, "delay": delay})
+                return
+
             conn = None
             try:
                 conn = db.connect(db_path)
@@ -458,16 +534,26 @@ def make_server(port=None, db_path=None, report_path=None):
                         self._json({"error": "需要 novel_id 和 "
                                              "verdict(like/mid/dislike/not_interested)"}, 400)
                         return
+                    # 先快照再写：撤销要还原"打分之前"的状态，而不是反向打一档
+                    snap = db.feedback_snapshot(conn, [nid])
                     res = db.record_feedback(conn, nid, verdict)
-                    self._json({"ok": True, **res})
+                    self._json({"ok": True, "undo": _push_undo(snap), **res})
                 elif u.path == "/api/feedback_batch":
                     ids = body.get("ids") or []
                     verdict = body.get("verdict")
                     if not ids or verdict not in ("like", "dislike", "mid", "not_interested"):
                         self._json({"error": "需要 ids 和 verdict(like/mid/dislike/not_interested)"}, 400)
                         return
+                    snap = db.feedback_snapshot(conn, ids)
                     n = db.record_feedback_batch(conn, ids, verdict)
-                    self._json({"ok": True, "updated": n})
+                    self._json({"ok": True, "updated": n, "undo": _push_undo(snap)})
+                elif u.path == "/api/undo":
+                    snapshots = _pop_undo(str(body.get("token") or ""))
+                    if snapshots is None:
+                        self._json({"error": "撤销已过期"}, 410)
+                        return
+                    restored = db.restore_labels(conn, snapshots)
+                    self._json({"ok": True, "restored": restored})
                 elif u.path == "/api/impression":
                     ids = body.get("ids") or []
                     n = db.record_impressions(conn, ids)

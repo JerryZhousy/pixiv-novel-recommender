@@ -108,6 +108,22 @@ def _combine_logits(lq, lt, a, b, c):
     return a * lq + b * lt + c
 
 
+def _exposure_auc(rows, ev_idx, y_bin, proba):
+    """留出集里"非回溯负样本"子集的 AUC（与真实推荐场景对齐的诊断指标）。
+
+    时间切分留出集被「关注作者旧作回溯」的负样本主导（上万条），这类作品是
+    "作者你关注、但旧作长期没收"——与推荐流里"新作是否要读"的分布并不相同。
+    只看留出集里非 follow_backfill 的部分，更接近"给新作重排"的实际任务。
+    子集里只有一类样本时返回 None。
+    """
+    from sklearn.metrics import roc_auc_score
+    src = np.array([(rows[i].get("label_source") or "") for i in ev_idx])
+    m = np.array([not s.startswith("follow_backfill") for s in src])
+    if m.sum() < 10 or len(np.unique(y_bin[ev_idx][m])) < 2:
+        return None
+    return float(roc_auc_score(y_bin[ev_idx][m], np.asarray(proba)[m]))
+
+
 def temporal_eval(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10, numeric_only=False):
     """时间切分评估：较早 (1-eval_frac) 训练，较晚 eval_frac 留出。
 
@@ -128,7 +144,9 @@ def temporal_eval(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10, numeric_only
     top = set() if numeric_only else features.top_author_ids(tr_rows, int(tcfg["top_authors"]))
     sl = None if numeric_only else features.series_like_counts_from_rows(tr_rows)
     al = None if numeric_only else features.author_like_counts_from_rows(tr_rows)
-    X = features.build_frame(rows, top, sl, al)
+    # 偏好率统计只从训练段构建（用全量会让留出期标签泄漏进特征）
+    st = None if numeric_only else features.PreferenceStats.from_rows(tr_rows)
+    X = features.build_frame(rows, top, sl, al, st)
     pipe = clone(features.build_pipeline(tcfg, numeric_only=numeric_only))
     pipe.fit(X.iloc[tr_idx], y_bin[tr_idx], clf__sample_weight=w[tr_idx])
     proba = pipe.predict_proba(X.iloc[ev_idx])[:, 1]
@@ -136,6 +154,7 @@ def temporal_eval(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10, numeric_only
     cutoff = datetime.fromtimestamp(times[ev_idx[0]])
     return {
         "auc": float(roc_auc_score(y_bin[ev_idx], proba)),
+        "auc_exposure": _exposure_auc(rows, ev_idx, y_bin, proba),
         "p_at_k": precision_at_k(y_bin[ev_idx], proba, k),
         "ndcg_at_k": ndcg_at_k(y_bin[ev_idx], proba, k),
         "cutoff": cutoff.strftime("%Y-%m-%d"),
@@ -147,18 +166,24 @@ def temporal_eval(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10, numeric_only
 def _fit_combiner(p_q, p_t, y, w, tcfg):
     """在 OOF 概率上确定 logit 组合器，返回 (a, b, c, mode, oof_auc)。
 
-    默认用**固定等权** a=b=1,c=0（logit 平均）：它低方差、稳健。本机实测：
-    学习到的组合器在 OOF 上占优，但留出段 0.688 反低于固定融合 0.731——
-    OOF 选择会被分布漂移误导。故 fixed_fallback=true（默认）时一律用固定等权；
-    想用学习组合器（权重裁剪为非负）可设 fixed_fallback: false。
+    默认用**固定权重** a=1、b=taste_weight（默认 0.5）、c=0：它低方差、稳健。
+    本机实测：学习到的组合器在 OOF 上占优，但留出段反而更低——OOF 选择会被分布
+    漂移误导。故 fixed_fallback=true（默认）时一律用固定权重；想用学习组合器
+    （权重裁剪为非负）可设 fixed_fallback: false。
+
+    taste_weight 为什么不是 1.0（等权）：口味塔变强之后（加入偏好率特征），
+    等权会过度信任它的噪声。三个时间切点实测，b≈0.5 的融合 AUC 稳定高于 b=1
+    （0.787 vs 0.777 @80%；0.823 vs 0.807 @90%）。b 越小越偏向"热度/质量塔"，
+    调大则更看重个人口味。
     """
     from sklearn.linear_model import LogisticRegression
     from sklearn.metrics import roc_auc_score
 
     two = tcfg.get("two_tower") or {}
     C = float(two.get("combiner_c", 1.0))
+    tw = float(two.get("taste_weight", 0.5))
     lq, lt = _logit(p_q), _logit(p_t)
-    fixed = (1.0, 1.0, 0.0)
+    fixed = (1.0, tw, 0.0)
     fixed_auc = float(roc_auc_score(y, _combine_logits(lq, lt, *fixed)))
     if bool(two.get("fixed_fallback", True)) or len(np.unique(y)) < 2:
         return fixed[0], fixed[1], fixed[2], "fixed", fixed_auc
@@ -203,7 +228,8 @@ def temporal_eval_two_tower(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10):
     top = features.top_author_ids(tr_rows, int(tcfg["top_authors"]))
     sl = features.series_like_counts_from_rows(tr_rows)
     al = features.author_like_counts_from_rows(tr_rows)
-    X = features.build_frame(rows, top, sl, al)
+    st = features.PreferenceStats.from_rows(tr_rows)
+    X = features.build_frame(rows, top, sl, al, st)
 
     quality = features.build_pipeline(tcfg, numeric_only=True)
     taste = features.build_pipeline(tcfg, taste_only=True)
@@ -228,14 +254,17 @@ def temporal_eval_two_tower(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10):
     t_ev = t.predict_proba(X.iloc[ev_idx])[:, 1]
     lq_ev, lt_ev = _logit(q_ev), _logit(t_ev)
     blend_ev = _sigmoid(_combine_logits(lq_ev, lt_ev, a, b, c))
-    fixed_ev = _sigmoid(_combine_logits(lq_ev, lt_ev, 1.0, 1.0, 0.0))
+    # 参照组：等权（a=b=1）融合。它不是默认值，但能直观看出 taste_weight 调低
+    # 到底带来了多少增益（b 由 two_tower.taste_weight 决定）
+    equal_ev = _sigmoid(_combine_logits(lq_ev, lt_ev, 1.0, 1.0, 0.0))
 
     cutoff = datetime.fromtimestamp(times[ev_idx[0]])
     return {
         "quality_auc": float(roc_auc_score(y_bin[ev_idx], q_ev)),
         "taste_auc": float(roc_auc_score(y_bin[ev_idx], t_ev)),
         "blend_auc": float(roc_auc_score(y_bin[ev_idx], blend_ev)),
-        "blend_fixed_auc": float(roc_auc_score(y_bin[ev_idx], fixed_ev)),
+        "blend_equal_auc": float(roc_auc_score(y_bin[ev_idx], equal_ev)),
+        "auc_exposure": _exposure_auc(rows, ev_idx, y_bin, blend_ev),
         "combiner": {"a": a, "b": b, "c": c, "mode": mode, "oof_auc": comb_oof_auc},
         "p_at_k": precision_at_k(y_bin[ev_idx], blend_ev, k),
         "ndcg_at_k": ndcg_at_k(y_bin[ev_idx], blend_ev, k),
@@ -245,11 +274,12 @@ def temporal_eval_two_tower(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10):
     }
 
 
-def fit_two_tower(rows, tcfg, y_bin, w, top_authors, series_likes, author_likes=None):
+def fit_two_tower(rows, tcfg, y_bin, w, top_authors, series_likes, author_likes=None,
+                  stats=None):
     """全量数据拟合两塔 + 全量 OOF 拟合组合器，返回 TwoTowerScorer。"""
     from sklearn.base import clone
 
-    X = features.build_frame(rows, top_authors, series_likes, author_likes)
+    X = features.build_frame(rows, top_authors, series_likes, author_likes, stats)
     quality = features.build_pipeline(tcfg, numeric_only=True)
     taste = features.build_pipeline(tcfg, taste_only=True)
     n_splits = min(int(tcfg["cv_folds"]),
@@ -314,7 +344,14 @@ def main(cfg=None, db_path=None, model_path=None):
     top_authors = features.top_author_ids(rows, int(tcfg["top_authors"]))
     series_likes = features.series_like_counts_from_rows(rows)
     author_likes = features.author_like_counts_from_rows(rows)
-    X = features.build_frame(rows, top_authors, series_likes, author_likes)
+    # 偏好率统计：全量已标注数据（部署时的口径——打分阶段就是拿这份统计算特征）
+    stats = features.PreferenceStats.from_rows(
+        rows,
+        k_tag=float(tcfg.get("pref_smoothing_tags", 8.0)),
+        k_author=float(tcfg.get("pref_smoothing_authors", 4.0)),
+        k_series=float(tcfg.get("pref_smoothing_series", 4.0)),
+    )
+    X = features.build_frame(rows, top_authors, series_likes, author_likes, stats)
     pipeline = features.build_pipeline(tcfg)
     times = np.array([_ts(r.get("create_date")) for r in rows])
 
@@ -330,8 +367,11 @@ def main(cfg=None, db_path=None, model_path=None):
               f"（正样本 {te_tt['n_pos_eval']}）")
         print(f"[评估·时间切分·两塔] 质量塔 AUC {te_tt['quality_auc']:.3f} ｜ "
               f"口味塔 AUC {te_tt['taste_auc']:.3f} ｜ 融合 AUC {te_tt['blend_auc']:.3f}"
-              f"（taste_gain {gain:+.3f}）｜ 固定融合 {te_tt['blend_fixed_auc']:.3f} ｜ "
+              f"（taste_gain {gain:+.3f}）｜ 等权融合 {te_tt['blend_equal_auc']:.3f} ｜ "
               f"旧单模型 {old_s}")
+        if te_tt.get("auc_exposure") is not None:
+            print(f"[评估·时间切分·两塔] 留出集里排除「关注旧作回溯」负样本后的 AUC "
+                  f"{te_tt['auc_exposure']:.3f}  ← 更接近'给推荐流新作重排'的真实任务")
         baseline_ge_full = te_tt["quality_auc"] >= te_tt["blend_auc"]
     elif te:
         print(f"[评估·时间切分] 训练截至 {te['cutoff']}，留出集 {te['n_eval']} 部"
@@ -339,6 +379,9 @@ def main(cfg=None, db_path=None, model_path=None):
         p10s = f"{te['p_at_k']:.0%}" if te["p_at_k"] is not None else "—"
         ndcgs = f"{te['ndcg_at_k']:.3f}" if te["ndcg_at_k"] is not None else "—"
         print(f"[评估·时间切分] 全特征：AUC {te['auc']:.3f} ｜ P@10 {p10s} ｜ NDCG@10 {ndcgs}")
+        if te.get("auc_exposure") is not None:
+            print(f"[评估·时间切分] 排除「关注旧作回溯」负样本后的 AUC "
+                  f"{te['auc_exposure']:.3f}  ← 更接近'给推荐流新作重排'的真实任务")
         if te_base:
             print(f"[评估·时间切分] 仅元数据基线：AUC {te_base['auc']:.3f}"
                   f"  ← 接近全特征则说明时间/热度混淆主导，标签特征没学到东西")
@@ -389,7 +432,7 @@ def main(cfg=None, db_path=None, model_path=None):
     q_pos, q_neg = [], []
     if saved_two_tower:
         scorer = fit_two_tower(rows, tcfg, y_bin, w, top_authors, series_likes,
-                               author_likes)
+                               author_likes, stats)
         pos_profile, neg_profile = features.taste_profile(scorer.taste_pipeline, rows)
         q_pos, q_neg = features.taste_profile(scorer.quality_pipeline, rows)
     else:
@@ -412,6 +455,18 @@ def main(cfg=None, db_path=None, model_path=None):
         print("\n===== 质量塔（外部元数据）系数 =====")
         for name, c in sorted(merged.items(), key=lambda kv: -kv[1]):
             print(f"  {name:<28} 权重 {c:+.3f}")
+
+    # 作者口味榜：偏好率特征把"作者收藏率"做成了可学习信号，但线性系数只有一个，
+    # 看不出具体是哪位作者。这里直接按平滑收藏率列出（至少 min_works 部作品，
+    # 防"1 部全收"的巧合霸榜），比 one-hot 的权重更可读。
+    au_rows = stats.top_authors(10, min_works=int(tcfg.get("pref_author_min_works", 3)))
+    if au_rows:
+        name_of = {str(r["user_id"]): r.get("user_name") or str(r["user_id"])
+                   for r in rows if r.get("user_id")}
+        print(f"\n===== 作者口味榜（平滑收藏率，至少 {tcfg.get('pref_author_min_works', 3)} 部作品）=====")
+        for uid, n_works, p_works, rate in au_rows:
+            print(f"  {name_of.get(uid, uid):<24} 收藏率 {rate:>5.0%}"
+                  f"（{p_works}/{n_works} 部）")
 
     # ---- 高价值标签候选（你喜欢但稀少的标签）----
     cands = high_value_tag_candidates(rows)
@@ -477,7 +532,9 @@ def main(cfg=None, db_path=None, model_path=None):
             "quality_auc": te_tt["quality_auc"],
             "taste_auc": te_tt["taste_auc"],
             "blend_auc": te_tt["blend_auc"],
-            "blend_fixed_auc": te_tt["blend_fixed_auc"],
+            "blend_equal_auc": te_tt["blend_equal_auc"],
+            "taste_weight": float((tcfg.get("two_tower") or {}).get("taste_weight", 0.5)),
+            "auc_exposure": te_tt.get("auc_exposure"),
             "taste_gain": te_tt["blend_auc"] - te_tt["quality_auc"],
             "combiner": te_tt["combiner"],
             "old_single_auc": te["auc"] if te else None,
@@ -493,6 +550,7 @@ def main(cfg=None, db_path=None, model_path=None):
             "temporal_p_at_10": te["p_at_k"] if te else None,
             "temporal_ndcg_at_10": te["ndcg_at_k"] if te else None,
             "baseline_auc": te_base["auc"] if te_base else None,
+            "auc_exposure": te.get("auc_exposure") if te else None,
             "baseline_ge_full": baseline_ge_full,
             "old_single_auc": te["auc"] if te else None,
             "n_pos": pos, "n_neg": neg, "n_dislike": dislike, "n_mid": mid,
@@ -500,11 +558,13 @@ def main(cfg=None, db_path=None, model_path=None):
             "model": effective_model, "sklearn_version": sklearn_version,
         }
     model_path.parent.mkdir(parents=True, exist_ok=True)
+    # stats 与模型一起保存：打分时（recommend/subscribe）直接复用训练时的收藏率
+    # 统计，调用方不需要再算一遍，也不会出现"训练用 A 口径、打分用 B 口径"的错位
     if saved_two_tower:
-        joblib.dump({"model_type": "two_tower", "scorer": scorer,
+        joblib.dump({"model_type": "two_tower", "scorer": scorer, "stats": stats,
                      "top_authors": sorted(top_authors), "meta": meta}, model_path)
     else:
-        joblib.dump({"model_type": "single", "pipeline": pipeline,
+        joblib.dump({"model_type": "single", "pipeline": pipeline, "stats": stats,
                      "top_authors": sorted(top_authors), "meta": meta}, model_path)
     print(f"\n[完成] 模型已保存：{model_path}（{effective_model}）")
     print("下一步：python tune_boost.py（可选）→ python recommend.py")

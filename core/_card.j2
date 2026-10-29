@@ -1,0 +1,97 @@
+{# 单个标签 chip：命中（模型贡献）/ 高价值（配置加权）用不同底色，
+   日文标签单独标 lang 以拿到正确的字形。 #}
+{% macro tagchip(t, hit=False, boosted=False) -%}
+<span class="tag{% if hit %} tag--hit{% endif %}{% if boosted %} tag--boost{% endif %}"
+  {%- if t | ja %} lang="ja"{% endif %}
+  {%- if boosted %} title="高价值标签（已加权）"{% endif %}>{% if boosted %}★ {% endif %}{{ t }}</span>
+{%- endmacro %}
+
+{# 作品卡片：电脑版与手机版共用同一份 markup。
+   两个模板各 include 一次，面板（推荐/订阅）只是传入不同的 items 列表——
+   以前是 4 份几乎一样的卡片 HTML（桌面×2 + 手机×2），改一处要改四处。
+
+   参数：
+     it        展示项（recommend.to_item 的产物 + rank/tier/why_tags 等）
+     mobile    手机版：链接额外带 data-web（App 唤起失败时回落网页版）
+     show_rank 订阅面板不显示名次（订阅是按标签抓的，名次没有意义） #}
+{% macro card(it, mobile=False, show_rank=True) %}
+  {# 旧数据/测试构造的 item 可能没有这些键：一律给安全默认值 #}
+  {% set content = it.tags_content if it.tags_content is defined else it.tags %}
+  {% set boost = it.boost_tags if it.boost_tags is defined else [] %}
+  {% set why = it.why_tags if it.why_tags is defined else [] %}
+  {# 「命中」= 模型给出的正向贡献标签；只保留确实挂在这部作品上的（防止版本漂移） #}
+  {% set hits = why | select('in', content) | list %}
+  {% set others = content | reject('in', hits) | list %}
+  {% set shown_others = others[:3] %}
+  {% set rest = others[3:] %}
+  {% set tcls = 't3' if it.tier == '强推' else ('t2' if it.tier == '可看' else 't1') %}
+<article class="card" data-id="{{ it.novel_id }}" tabindex="0">
+  <div class="card-done">
+    <span class="ok" data-done-msg>✓ 已标记</span>
+    {# 折叠后仍保留标题：连打几部之后，"撤销"要知道撤的是哪一部 #}
+    <span class="done-title">{{ it.first_title or it.title }}</span>
+    <button type="button" class="linkbtn" data-undo>撤销</button>
+  </div>
+  <div class="card-body">
+    <div class="card-top">
+      <input type="checkbox" class="selbox" data-id="{{ it.novel_id }}"
+             aria-label="选择《{{ it.title }}》">
+      {% if show_rank and it.rank %}<span class="rank">{{ it.rank }}</span>{% endif %}
+      <div class="card-head">
+        <a class="title" href="{{ it.first_url or it.url }}" target="_blank" rel="noopener"
+           data-id="{{ it.novel_id }}"
+           {%- if it.first_novel_id %} data-open-id="{{ it.first_novel_id }}"
+           title="系列{{ it.series_title | series }}第 1 章（模型推荐的是：{{ it.title }}）"
+           {%- endif %}
+           {%- if mobile %} data-web="{{ it.first_url or it.url }}"{% endif %}
+           onclick="return openRead(this)">{{ it.first_title or it.title }}</a>
+        <div class="meta">
+          <span>{{ it.author }}</span>
+          {%- if it.first_novel_id %}<span class="dot">·</span>
+          <span>系列 1/{{ it.chapter_count or '?' }}{% if it.chapter_count %} · 共 {{ it.chapter_count }} 章{% endif %}</span>
+          {%- elif it.is_series %}<span class="dot">·</span>
+          <span>系列{% if it.series_title %}{{ it.series_title | series }}{% endif %}</span>{% endif %}
+          {%- if it.r18 %}<span class="dot">·</span><span class="r18">R-18</span>{% endif %}
+          <span class="dot">·</span><span class="num">{{ it.text_length | fmtlen }}</span>
+          <span class="dot">·</span><span class="num">♥ {{ it.total_bookmarks | fmtnum }}</span>
+          <span class="dot">·</span><span class="num">👁 {{ it.total_view | fmtnum }}</span>
+          {%- if it.source_badge %}<span class="dot">·</span><span class="src">{{ it.source_badge }}</span>{% endif %}
+          {%- if it.explore %}<span class="dot">·</span><span class="explore">🧪 探索</span>{% endif %}
+        </div>
+      </div>
+      <span class="tier {{ tcls }}">{{ it.tier }}</span>
+    </div>
+
+    {# 标签行：命中标签（模型贡献）在前，其余内容标签在后，默认只显示 4 个 + 展开。
+       语言/篇幅/R-18 这类元数据标签已经在 to_item 里拆到 meta_tags，不再占 chip。 #}
+    <div class="tags">
+      {%- if hits %}<span class="tags-label">命中</span>{% endif %}
+      {%- for t in hits %}{{ tagchip(t, hit=True, boosted=(t in boost)) }}{% endfor %}
+      {%- if hits and others %}<span class="tags-sep" aria-hidden="true"></span>{% endif %}
+      {%- for t in shown_others %}{{ tagchip(t, boosted=(t in boost)) }}{% endfor %}
+      {%- if rest %}
+      <button type="button" class="tag-more" data-more aria-expanded="false">+{{ rest | length }}</button>
+      <span class="tags-rest" hidden>
+        {%- for t in rest %}{{ tagchip(t, boosted=(t in boost)) }}{% endfor %}
+      </span>
+      {%- endif %}
+    </div>
+
+    <div class="act">
+      <div class="seg" role="group" aria-label="给《{{ it.title }}》打分">
+        <button type="button" data-v="like" aria-pressed="false" title="喜欢（快捷键 1）"><span class="emo">👍</span><span class="lbl">喜欢</span></button>
+        <button type="button" data-v="mid" aria-pressed="false" title="一般（快捷键 2）"><span class="emo">😐</span><span class="lbl">一般</span></button>
+        <button type="button" data-v="dislike" aria-pressed="false" title="不喜欢（快捷键 3）"><span class="emo">👎</span><span class="lbl">不喜欢</span></button>
+        <button type="button" data-v="not_interested" aria-pressed="false" title="不感兴趣（快捷键 4）"><span class="emo">🚫</span><span class="lbl">不感兴趣</span></button>
+      </div>
+      <div class="tools">
+        <button type="button" class="iconbtn" data-later data-id="{{ it.novel_id }}"
+                aria-pressed="false" title="稍后再看（加入 pixiv 标记，快捷键 B）"
+                aria-label="稍后再看">🔖</button>
+        <button type="button" class="iconbtn" onclick="openTagModal(this)"
+                title="屏蔽标签" aria-label="屏蔽标签">🏷</button>
+      </div>
+    </div>
+  </div>
+</article>
+{% endmacro %}

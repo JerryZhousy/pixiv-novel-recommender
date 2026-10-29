@@ -6,15 +6,17 @@
 正文平假名占「平假名+片假名+汉字」的比例通常远高于 0.3；而中文最多在引用日文原名时
 带出少量假名（「鬼滅の刃」「ヒロアカ」），占比远低于该值。
 
-字数判定（collect.min_text_length，默认 1500）：接口返回的 text_length（即 Pixiv
-页面显示的「字数」）低于阈值的短篇不入库；字数为 0 或缺失（个别网页接口没有该字段）
-视为未知——宁可放过也不误杀。两项过滤相互独立（关掉中文过滤后字数过滤仍然生效）。
+字数判定（collect.min_text_length，默认 1000）：接口返回的 text_length（即 Pixiv
+页面显示的「字数」）低于阈值的**单篇**作品不入库；**系列作品不看字数**——系列里
+的一章可能只有几百字，按单章砍掉会直接断掉追更。字数为 0 或缺失（个别网页接口
+没有该字段）视为未知——宁可放过也不误杀。两项过滤相互独立（关掉中文过滤后字数
+过滤仍然生效）。
 
   - 标题+简介里没有任何汉字和假名 → 英文/韩文等其它语言，丢弃
     （标题简介全空、无法判定的保留——正常作品必有标题，这条只为防御异常数据）；
   - 平假名占比 ≥ 0.25 → 日文，丢弃；
   - 片假名为主（假名合计占比 ≥ 0.5，如纯片假名标题）→ 非中文，丢弃；
-  - 字数已知且低于 min_text_length → 短篇，丢弃；
+  - 字数已知且低于 min_text_length，且**不属于任何系列** → 短篇，丢弃；
   - 其余 → 保留。
 
 判定不用标签——中文同人也常挂日文系列标签，标签语言不代表作品语言。
@@ -28,7 +30,7 @@ import json
 import re
 from datetime import datetime
 
-from . import settings
+from . import features, settings
 from .files import atomic_write_text
 
 SKIP_FILENAME = "skipped_lang.json"
@@ -70,16 +72,27 @@ def is_chinese(n):
     return True
 
 
-def keep_novel(n, only_chinese=True, min_text_length=0):
+def keep_novel(n, only_chinese=True, min_text_length=0, min_text_length_series=0):
     """入库/展示判定：已收藏的无条件保留；其余必须是中文（only_chinese）且字数
-    达标（min_text_length>0 时启用）。两项过滤相互独立，字数未知不误杀。"""
+    达标（min_text_length>0 时启用）。两项过滤相互独立，字数未知不误杀。
+
+    **系列作品默认不受字数过滤**：系列里的一章可能只有几百字，但整部作品很长，按单章
+    字数砍掉会直接断掉追更（推荐里命中的常是系列中间某章）。语言过滤对系列照常生效
+    ——它判的是"这门语言你读不读"，与篇幅无关。
+
+    min_text_length_series 是给系列的**可选**下限（默认 0 = 完全不筛）：
+    系列里也有「作者的话」「新书公告」这种几十字的占位章，想看干净一点可以设 300。
+    """
     if bool(n.get("is_bookmarked")):
         return True
     if only_chinese and not is_chinese(n):
         return False
-    if min_text_length:
-        tl = _text_length(n)
-        if tl and tl < min_text_length:
+    tl = _text_length(n) if (min_text_length or min_text_length_series) else 0
+    if tl:
+        if features.is_series_novel(n):
+            if min_text_length_series and tl < int(min_text_length_series):
+                return False
+        elif min_text_length and tl < min_text_length:
             return False
     return True
 
@@ -100,18 +113,21 @@ def _lang_reason(n):
     return f"假名合计占比 {(hira + kata) / cjk:.2f} ≥ {_KANA_RATIO_FOREIGN}"
 
 
-def skip_reason(n, only_chinese=True, min_text_length=0):
+def skip_reason(n, only_chinese=True, min_text_length=0, min_text_length_series=0):
     """复算丢弃依据，返回简短中文说明（与 keep_novel 的丢弃分支一一对应）。"""
     if only_chinese and not is_chinese(n):
         return _lang_reason(n)
-    if min_text_length:
-        tl = _text_length(n)
-        if tl and tl < min_text_length:
-            return f"字数 {tl} < {min_text_length}"
+    tl = _text_length(n)
+    if tl and features.is_series_novel(n):
+        if min_text_length_series and tl < int(min_text_length_series):
+            return f"字数 {tl} < {min_text_length_series}（系列占位章）"
+    elif tl and min_text_length and tl < min_text_length:
+        return f"字数 {tl} < {min_text_length}（单篇）"
     return "未知依据（过滤判定与说明复算不一致，请反馈）"
 
 
-def record_skipped(n, channel="", run_id="", only_chinese=True, min_text_length=0):
+def record_skipped(n, channel="", run_id="", only_chinese=True, min_text_length=0,
+                   min_text_length_series=0):
     """把被过滤（语言/字数）的作品记入 data/skipped_lang.json，供人工复核误判。
 
     同一作品跨通道/批次去重合并（times 累加、channels/runs 并集），避免清单里
@@ -145,7 +161,8 @@ def record_skipped(n, channel="", run_id="", only_chinese=True, min_text_length=
                 "url": f"https://www.pixiv.net/novel/show.php?id={novel_id}",
                 "caption_excerpt": caption[:120],
                 "reason": skip_reason(n, only_chinese=only_chinese,
-                                      min_text_length=min_text_length),
+                                      min_text_length=min_text_length,
+                                      min_text_length_series=min_text_length_series),
                 "channels": [],
                 "runs": [],
                 "times": 0,
@@ -157,7 +174,8 @@ def record_skipped(n, channel="", run_id="", only_chinese=True, min_text_length=
         entry["user_id"] = user.get("id")
         entry["user_name"] = user.get("name")
         entry["reason"] = skip_reason(n, only_chinese=only_chinese,
-                                      min_text_length=min_text_length)
+                                      min_text_length=min_text_length,
+                                      min_text_length_series=min_text_length_series)
         chans = set(entry.get("channels") or [])
         if channel:
             chans.add(channel)
@@ -178,13 +196,14 @@ def record_skipped(n, channel="", run_id="", only_chinese=True, min_text_length=
 
 
 def filter_feed(items, channel="history", run_id="", only_chinese=True,
-                min_text_length=0):
+                min_text_length=0, min_text_length_series=0):
     """生成器包装：按抓取准入规则（中文 + 最低字数）跳过不合格作品并逐条记明细，
     耗尽时分类打印跳过数量（调用方需完整消费）。"""
     skipped_lang = 0
     skipped_len = 0
     for n in items:
-        if keep_novel(n, only_chinese=only_chinese, min_text_length=min_text_length):
+        if keep_novel(n, only_chinese=only_chinese, min_text_length=min_text_length,
+                      min_text_length_series=min_text_length_series):
             yield n
         else:
             if only_chinese and not is_chinese(n):
@@ -193,10 +212,12 @@ def filter_feed(items, channel="history", run_id="", only_chinese=True,
                 skipped_len += 1
             record_skipped(n, channel=channel, run_id=run_id,
                            only_chinese=only_chinese,
-                           min_text_length=min_text_length)
+                           min_text_length=min_text_length,
+                           min_text_length_series=min_text_length_series)
     if skipped_lang:
         print(f"[语言过滤] 跳过 {skipped_lang} 部非中文作品（collect.only_chinese），"
               f"明细见 data/{SKIP_FILENAME}")
     if skipped_len:
-        print(f"[字数过滤] 跳过 {skipped_len} 部不足 {min_text_length} 字的作品"
-              f"（collect.min_text_length），明细见 data/{SKIP_FILENAME}")
+        print(f"[字数过滤] 跳过 {skipped_len} 部不足 {min_text_length} 字的单篇作品"
+              f"（collect.min_text_length；系列作品不受限），"
+              f"明细见 data/{SKIP_FILENAME}")

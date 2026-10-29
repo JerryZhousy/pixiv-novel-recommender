@@ -2,19 +2,24 @@
 
 特征（按计划：仅标签 + 元数据 + 简介，不用图片/正文）：
   - 标签集合 → TF-IDF（每部小说的标签串视作"文档"，标签视作"词"）
-  - 作者     → one-hot（收藏中高频作者，其余归入 AUTHOR::OTHER）
+  - 作者     → one-hot（收藏中高频作者，其余归入 AUTHOR::OTHER；train.top_authors
+               默认 0 = 关闭——实测收藏率特征已覆盖它，且 one-hot 对稀疏作者是纯噪声）
   - 简介     → char n-gram TF-IDF（可选，train.caption_features；易过拟合，见 README）
   - 数值     → 字数/收藏数/浏览数/同系列已收藏数（log1p+标准化）、是否系列、
                是否 R-18（原样通过）
   - 比值     → 收藏密度（收藏/字数）、收藏转化率（收藏/浏览）——线性模型学不出
                计数特征间的交互，比值让"单位字数/单位浏览的收藏效率"直接入模
-  - 个性化   → 作者收藏数（该作者已被收藏的部数，连续值；与作者 one-hot 的
-               "是不是高频作者"互补，且不设 top_authors 的硬截断）
+  - 个性化   → 作者收藏数（该作者已被收藏的部数，连续值）、同系列已收藏数
+  - 偏好率   → 标签/作者/系列的**收藏率**（经验贝叶斯平滑），见 PreferenceStats：
+               作者收藏数只说明"你收过这位作者几部"，没有分母——多产作者天然占优；
+               收藏率才是"这位作者的作品你有多大比例会收"，且对小样本做平滑，
+               新作者/新系列自然回落到全局均值（中性），不会乱给极端权重
   - 不包含"发布距今天数"：它是时间混淆的主要载体，已从评分特征移除
     （老化窗口逻辑用独立的 days_since_publish()，不受影响）
 """
 import json
 import re
+from collections import defaultdict
 from itertools import combinations
 
 import numpy as np
@@ -47,8 +52,10 @@ def is_r18_tag(tag):
 # 模型会学到"看到短編/中國語就判负"（这些标记在随机负样本里高频出现），
 # 把真正的题材信号淹没。配置里的额外项（train.non_content_tags）另行注入。
 META_TAGS = frozenset({
-    # 语言
-    "中國語", "中国语", "中文", "中文繁體", "繁體中文", "简体中文", "Chinese",
+    # 语言：pixiv 上同一个事实有多种写法（简/繁/日文新字体/英文），全都要认——
+    # 只写"中國語"会漏掉实际更常见的"中国語"，让它变成内容标签进模型和报告
+    "中國語", "中国語", "中国语", "中文", "中文繁體", "繁體中文", "简体中文",
+    "简体", "繁體", "简中", "繁中", "Chinese",
     # 篇幅
     "短編", "短篇", "長編", "长篇", "連載", "连载", "完結", "完结", "読切",
     # 原创性 / 媒介
@@ -93,12 +100,20 @@ FEATURE_COLUMNS = [
     "text_length", "total_bookmarks", "total_view", "series_likes", "users_badge",
     "bookmark_density", "view_bookmark_rate", "author_likes",
     "is_series", "r18", "wish_badge",
+    # 偏好率（由 PreferenceStats 计算，见类注释）：标签/作者/系列的平滑收藏率
+    "tag_rate_mean", "tag_rate_max", "tag_hit_frac",
+    "author_rate", "author_n", "series_rate",
 ]
 COUNT_COLS = ["text_length", "total_bookmarks", "total_view", "series_likes", "users_badge",
               "bookmark_density", "view_bookmark_rate"]
 # 个性化计数特征：进口味塔与全特征模型，不进质量塔/元数据基线（它们是口味信号，
 # 混进"仅元数据"基线会让混淆诊断失去意义）
 PERSONAL_COUNT_COLS = ["author_likes"]
+# 偏好率列（概率量，0~1，已由平滑约束在合理区间）：只做标准化，不能套 log1p
+RATE_COLS = ["tag_rate_mean", "tag_rate_max", "tag_hit_frac", "author_rate", "series_rate"]
+# 偏好计数（作者作品数）：与其它计数一样 log1p + 标准化
+PREF_COUNT_COLS = ["author_n"]
+PREF_COLS = RATE_COLS + PREF_COUNT_COLS
 # 0/1 标志列：直接 passthrough（不做 log/标准化）
 FLAG_COLS = ["is_series", "r18", "wish_badge"]
 
@@ -115,11 +130,132 @@ COUNT_NAME_MAP = {
 }
 FLAG_NAME_MAP = {"is_series": "是否系列", "r18": "R-18", "wish_badge": "続編希望"}
 
+# 偏好率列 → 画像显示名
+RATE_NAME_MAP = {
+    "tag_rate_mean": "标签收藏率均值",
+    "tag_rate_max": "标签收藏率最高",
+    "tag_hit_frac": "已知标签占比",
+    "author_rate": "作者收藏率",
+    "author_n": "作者作品数",
+    "series_rate": "系列收藏率",
+}
+
+
+class PreferenceStats:
+    """标签 / 作者 / 系列的**收藏率**统计（经验贝叶斯平滑），供偏好率特征使用。
+
+    为什么需要它：作者 one-hot 只回答"是不是高频作者"，作者收藏数只回答"收过几部"
+    ——两者都没有分母。一位更了 200 部你收了 20 部（10%）的作者，和一位更了 21 部
+    你收了 20 部（95%）的作者，在"收藏数"上是同一个量级，但后者显然更对口。
+
+    平滑：rate = (p + k·prior) / (n + k)。n 越小越靠近全局收藏率 prior，
+    于是新作者/新系列/新标签自动是"中性"的，不会因为 1 部作品的巧合拿到极端权重。
+    k 的取值由时间切分实测确定（标签 8 / 作者 4 / 系列 4，见 README）。
+
+    **只允许用训练段数据构建**：时间切分评估里必须用训练段行建 stats，否则留出期的
+    标签会通过 rate 泄漏进特征（AUC 会虚高）。train.py 已按此约定调用。
+    """
+
+    def __init__(self, prior, tag=None, author=None, series=None,
+                 k_tag=8.0, k_author=4.0, k_series=4.0):
+        self.prior = float(prior)
+        self.tag = tag or {}
+        self.author = author or {}
+        self.series = series or {}
+        self.k_tag = float(k_tag)
+        self.k_author = float(k_author)
+        self.k_series = float(k_series)
+
+    # ---------- 构建 ----------
+    @staticmethod
+    def _smooth(items, prior, k):
+        """items: [(key, label)] → {key: (n, p, rate)}（label 1=收藏）。"""
+        st = defaultdict(lambda: [0, 0])
+        for key, lab in items:
+            if not key:
+                continue
+            st[key][0] += 1
+            st[key][1] += lab
+        return {key: (c, p, (p + k * prior) / (c + k)) for key, (c, p) in st.items()}
+
+    @classmethod
+    def from_rows(cls, rows, k_tag=8.0, k_author=4.0, k_series=4.0):
+        """从已标注行构建（label=1 视为收藏；-1/0 视为未收藏）。"""
+        rows = list(rows or [])
+        if not rows:
+            return cls(0.5)
+        prior = float(np.mean([1 if r.get("label") == 1 else 0 for r in rows]))
+        tags, auth, ser = [], [], []
+        for r in rows:
+            lab = 1 if r.get("label") == 1 else 0
+            tl = r.get("tags")
+            if isinstance(tl, str):
+                try:
+                    tl = json.loads(tl)
+                except (ValueError, TypeError):
+                    tl = []
+            for t in set(tl or []):
+                if is_content_tag(t):
+                    tags.append((t, lab))
+            auth.append((str(r["user_id"]) if r.get("user_id") else "", lab))
+            if r.get("is_series") and r.get("series_title"):
+                ser.append((r["series_title"], lab))
+        return cls(prior,
+                   cls._smooth(tags, prior, k_tag),
+                   cls._smooth(auth, prior, k_author),
+                   cls._smooth(ser, prior, k_series),
+                   k_tag, k_author, k_series)
+
+    # ---------- 使用 ----------
+    def features(self, rec):
+        """单部作品的偏好率特征（缺统计时回落到 prior，即中性）。"""
+        prior = self.prior
+        tl = rec.get("tags") or []
+        if isinstance(tl, str):
+            try:
+                tl = json.loads(tl)
+            except (ValueError, TypeError):
+                tl = []
+        content = [t for t in tl if is_content_tag(t)]
+        vals = [self.tag[t][2] for t in content if t in self.tag]
+        au = self.author.get(str(rec["user_id"]) if rec.get("user_id") else "")
+        se = self.series.get(rec.get("series_title") or "")
+        return {
+            "tag_rate_mean": float(np.mean(vals)) if vals else prior,
+            "tag_rate_max": float(np.max(vals)) if vals else prior,
+            # 已知标签占比：这部作品的标签有多少是模型见过的（衡量"可解释程度"）
+            "tag_hit_frac": (float(len(vals)) / len(content)) if content else 0.0,
+            "author_rate": float(au[2]) if au else prior,
+            "author_n": float(au[0]) if au else 0.0,
+            "series_rate": float(se[2]) if se else prior,
+        }
+
+    def top_authors(self, n=10, min_works=3):
+        """作者口味榜：按平滑收藏率排序（(rate, n, p) 三元组 + 作者 id）。"""
+        items = [(uid, n_, p_, rate) for uid, (n_, p_, rate) in self.author.items()
+                 if n_ >= min_works]
+        items.sort(key=lambda x: (-x[3], -x[1]))
+        return items[:n]
+
+
 
 def clean_caption(text):
     r"""简介去 HTML 标签/换行，压成单行文本（供 char n-gram 向量化）。"""
     t = re.sub(r"<[^>]+>", " ", str(text or ""))
     return re.sub(r"\s+", " ", t).strip()
+
+
+def is_series_novel(n):
+    """App-API 作品对象是否属于某个系列（`series` 字段带 id/title 任一即可）。
+
+    只判"是不是系列作品"，不关心系列叫什么——字数过滤要给系列作品开后门
+    （单章可能只有 800 字，但整部系列很长），db.parse_novel 也复用它推导
+    is_series / series_id，避免两处口径漂移。
+    """
+    series = n.get("series") or {}
+    if not isinstance(series, dict):
+        return False
+    return any(series.get(k) for k in ("id", "series_id", "work_id", "title"))
 
 
 def days_since_publish(create_date):
@@ -169,13 +305,16 @@ def split_tag(tag):
     return seen
 
 
-def record_to_feature_row(rec, top_authors, series_likes=None, author_likes=None):
+def record_to_feature_row(rec, top_authors, series_likes=None, author_likes=None,
+                          stats=None):
     """数据库行（或 parse_novel 结果）→ 特征行 dict。
 
     series_likes：{系列名: 同系列已收藏部数}（db.series_like_counts 的结果），
     即"同系列加分"——同系列前几部你都收藏了，后续部数理应获得更高先验。
     author_likes：{作者id字符串: 已收藏部数}（db.author_like_counts 的结果），
     同理是"同作者加分"的连续版。
+    stats：PreferenceStats（标签/作者/系列的平滑收藏率）。None 时偏好率列全部取
+    0.5 中性值——旧模型（没有 stats）也能正常打分，只是少了这几个信号。
     """
     tags = rec.get("tags") or []
     if isinstance(tags, str):
@@ -187,7 +326,7 @@ def record_to_feature_row(rec, top_authors, series_likes=None, author_likes=None
     bm = float(rec.get("total_bookmarks") or 0)
     tv = float(rec.get("total_view") or 0)
     uid = rec.get("user_id")
-    return {
+    row = {
         "tags_str": TAG_SEP.join(t for t in content_tags if t),
         "tag_pairs_str": tag_pairs_str(content_tags),
         "author_str": author_token(uid, top_authors),
@@ -207,11 +346,14 @@ def record_to_feature_row(rec, top_authors, series_likes=None, author_likes=None
         "is_series": int(bool(rec.get("is_series"))),
         "r18": int(bool(rec.get("r18"))),
     }
+    row.update(stats.features(rec) if stats is not None
+               else {c: (0.0 if c == "author_n" else 0.5) for c in PREF_COLS})
+    return row
 
 
-def build_frame(records, top_authors, series_likes=None, author_likes=None):
+def build_frame(records, top_authors, series_likes=None, author_likes=None, stats=None):
     import pandas as pd
-    rows = [record_to_feature_row(r, top_authors, series_likes, author_likes)
+    rows = [record_to_feature_row(r, top_authors, series_likes, author_likes, stats)
             for r in records]
     return pd.DataFrame(rows, columns=FEATURE_COLUMNS)
 
@@ -302,9 +444,13 @@ def build_pipeline(train_cfg, numeric_only=False, taste_only=False):
                 ("tag_pairs", TfidfVectorizer(tokenizer=_tag_tokenizer, token_pattern=None,
                                               lowercase=False, min_df=pair_min_df),
                  "tag_pairs_str"))
-        transformers.append(
-            ("author", CountVectorizer(tokenizer=_tag_tokenizer, token_pattern=None,
-                                       lowercase=False, binary=True), "author_str"))
+        # 作者 one-hot：只有配置了 top_authors > 0 才启用。实测（本机 2.2 万条）
+        # 加入偏好率特征后 one-hot 反而略降 AUC（稀疏作者的权重是纯噪声），
+        # 默认关闭；想要"记住这位作者"的显式权重可调回 50~100
+        if int(train_cfg.get("top_authors", 0) or 0) > 0:
+            transformers.append(
+                ("author", CountVectorizer(tokenizer=_tag_tokenizer, token_pattern=None,
+                                           lowercase=False, binary=True), "author_str"))
         # 简介 char n-gram 易过拟合（高维稀疏 + 样本少），做成可开关并默认收紧正则
         # （min_df 提高）。实测对时间切分 AUC 无增益，故默认关闭（与 settings 一致）
         if train_cfg.get("caption_features", False):
@@ -315,6 +461,12 @@ def build_pipeline(train_cfg, numeric_only=False, taste_only=False):
                     min_df=int(train_cfg.get("caption_min_df", 5)),
                     max_features=int(train_cfg.get("caption_max_features", 30000)),
                     sublinear_tf=True), "caption"))
+        # 偏好率（标签/作者/系列的平滑收藏率）：口味塔的核心信号，也进全特征模型；
+        # 不进质量塔/元数据基线（它们是口味信号，会让混淆诊断失去意义）
+        transformers.append(("rates", StandardScaler(), RATE_COLS))
+        transformers.append(
+            ("pref_counts", Pipeline([("log", FunctionTransformer(np.log1p)),
+                                      ("scale", StandardScaler())]), PREF_COUNT_COLS))
         if taste_only:
             # 口味塔的数值块只含"个性化计数"（同系列/作者已收藏数），
             # 不含热度/字数/比值等客观信号
@@ -385,6 +537,9 @@ def _feature_names(prep, rows):
         elif name == "counts":
             for c in cols:
                 names.append(COUNT_NAME_MAP.get(c, c))
+        elif name in ("rates", "pref_counts"):
+            for c in cols:
+                names.append(RATE_NAME_MAP.get(c, c))
         elif name == "flags":
             for c in cols:
                 names.append(FLAG_NAME_MAP.get(c, c))
@@ -459,13 +614,93 @@ class TwoTowerScorer:
         return 1.0 / (1.0 + np.exp(-z))
 
 
-def score_records(model, records, top_authors=None, series_likes=None, author_likes=None):
+def score_records(model, records, top_authors=None, series_likes=None, author_likes=None,
+                  stats=None):
     """统一评分入口：任何 model 都返回每条 P(喜欢) 的一维数组。
 
     model 为 train.py 保存的 dict；旧格式（仅 pipeline）自动包装为 PipelineScorer。
+    偏好率统计（stats）默认取模型里保存的那份——训练时算好、打分时原样复用，
+    调用方（recommend / subscribe）不需要关心它从哪来；旧模型没有该字段则自动
+    退化为中性值。
     """
     if top_authors is None:
         top_authors = set(model.get("top_authors") or [])
+    if stats is None:
+        stats = model.get("stats")
     scorer = model.get("scorer") or PipelineScorer(model["pipeline"])
-    X = build_frame(records, top_authors, series_likes, author_likes)
+    X = build_frame(records, top_authors, series_likes, author_likes, stats)
     return scorer.predict_proba(X)
+
+
+def explain_records(model, records, top_k=3, series_likes=None, author_likes=None,
+                    stats=None):
+    """每条记录「为什么被推荐」：top-k 正向内容标签贡献。
+
+    线性模型的输出是特征贡献之和，所以单条作品可以拆开解释：
+    贡献 = 该行 TF-IDF 值 × 系数。只保留 >0 的标签特征（负贡献不展示——告诉用户
+    "模型不喜欢你这条"对决策没帮助），按贡献降序取前 top_k。
+
+    两塔模型取**口味塔**（标签/作者/同系列），质量塔只有字数热度，解释不了口味。
+    旧格式单模型则取整条管道。任何一步对不上（特征名与系数长度不一致、模型不是
+    线性分类器、sklearn 版本变化）都返回等长的空列表——报告只是少了「命中」行，
+    绝不能因为解释而崩掉。
+
+    返回与 records 等长的 list[list[str]]。
+    """
+    empty = [[] for _ in records]
+    if not records:
+        return empty
+    try:
+        scorer = model.get("scorer") or PipelineScorer(model["pipeline"])
+    except KeyError:
+        return empty
+    pipeline = getattr(scorer, "taste_pipeline", None) or getattr(scorer, "pipeline", None)
+    if pipeline is None:
+        return empty
+    try:
+        prep = pipeline.named_steps["prep"]
+        clf = pipeline.named_steps["clf"]
+    except (AttributeError, KeyError):
+        return empty
+    if not hasattr(clf, "coef_"):
+        return empty
+
+    names = _feature_names(prep, records)
+    coef = np.asarray(clf.coef_).ravel()
+    if len(names) != len(coef):
+        return empty          # 对齐失败时放弃解释，避免输出错误信息
+
+    top_authors = set(model.get("top_authors") or [])
+    if stats is None:
+        stats = model.get("stats")
+    X = build_frame(records, top_authors, series_likes, author_likes, stats)
+    mat = prep.transform(X)
+    # ColumnTransformer 会按 sparse_threshold 决定返回稀疏还是稠密矩阵：
+    # 小语料/低维时密度超阈值就是 ndarray。两条路都要能走。
+    sparse = hasattr(mat, "tocsr")
+    if sparse:
+        weighted = mat.tocsr().multiply(coef)   # 逐元素乘系数
+        weighted.eliminate_zeros()
+
+    out = []
+    for i in range(mat.shape[0]):
+        if sparse:
+            row = weighted.getrow(i)
+            vals, cols = row.data, row.indices
+        else:
+            vals = np.asarray(mat[i]).ravel() * coef
+            cols = np.nonzero(vals)[0]
+            vals = vals[cols]
+        picked = []
+        if len(vals):
+            # 只对非零项排序（稀疏行通常几十个非零），比全量 argsort 快得多
+            order = np.argsort(-vals)[: top_k * 4]
+            for j in order:
+                if vals[j] <= 0 or len(picked) >= top_k:
+                    break
+                nm = names[cols[j]]
+                if nm.startswith("标签:"):
+                    picked.append(nm[3:])
+        out.append(picked)
+    return out
+

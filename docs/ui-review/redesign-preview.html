@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UI 优化提案 · Pixiv 小说推荐报告</title>
+<style>
+  :root{
+    --bg:#f4f6f9; --surface:#fff; --surface-2:#fafbfc;
+    --ink:#16202b; --ink-2:#5b6673; --ink-3:#8a94a3;
+    --line:#e4e8ef; --line-2:#eef1f6;
+    --accent:#1a73e8; --accent-ink:#1a56b8; --accent-soft:#eaf1fe;
+    --ok:#0f7b3f; --ok-soft:#e7f6ec;
+    --warn:#8a6a10; --warn-soft:#fdf4dc;
+    --bad:#b0322a; --bad-soft:#fdeceb;
+    --r:12px;
+    --shadow:0 1px 2px rgba(16,32,54,.06), 0 1px 3px rgba(16,32,54,.04);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{
+    background:var(--bg); color:var(--ink);
+    font:14px/1.55 "Segoe UI",system-ui,-apple-system,"Microsoft YaHei","PingFang SC",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  button{font:inherit;color:inherit}
+
+  /* ---------- page chrome ---------- */
+  .page{max-width:960px;margin:0 auto;padding:28px 20px 80px}
+  .hero{margin-bottom:26px}
+  .eyebrow{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3);font-weight:600}
+  .hero h1{font-size:26px;line-height:1.25;margin:6px 0 10px;letter-spacing:-.01em}
+  .hero p{margin:0;color:var(--ink-2);max-width:70ch}
+
+  .seg-view{
+    display:inline-flex;background:#e9edf3;border-radius:10px;padding:3px;gap:2px;
+    margin:18px 0 0;
+  }
+  .seg-view button{
+    border:0;background:transparent;border-radius:8px;padding:7px 16px;font-size:13px;
+    font-weight:600;color:var(--ink-2);cursor:pointer;transition:.15s;
+  }
+  .seg-view button[aria-selected="true"]{background:#fff;color:var(--ink);box-shadow:0 1px 2px rgba(16,32,54,.12)}
+
+  /* ---------- metrics ---------- */
+  .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:22px 0 8px}
+  .metric{background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px}
+  .metric .k{font-size:12px;color:var(--ink-3)}
+  .metric .v{display:flex;align-items:baseline;gap:8px;margin-top:4px}
+  .metric .now{font-size:13px;color:var(--ink-3);text-decoration:line-through}
+  .metric .new{font-size:20px;font-weight:700;letter-spacing:-.02em}
+  .metric .d{font-size:12px;font-weight:600;color:var(--ok)}
+  .metric .d.up{color:var(--bad)}
+
+  /* ---------- stage ---------- */
+  .stage-head{display:flex;align-items:center;justify-content:space-between;margin:26px 0 12px;gap:12px}
+  .stage-head h2{font-size:15px;margin:0}
+  .hint{font-size:12px;color:var(--ink-3)}
+  kbd{
+    font:600 11px/1 ui-monospace,SFMono-Regular,Consolas,monospace;background:#fff;
+    border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:3px 5px;color:var(--ink-2)
+  }
+  .stage{background:var(--surface-2);border:1px solid var(--line);border-radius:16px;padding:16px}
+  .stage-list{display:flex;flex-direction:column;gap:10px}
+
+  /* ---------- BEFORE (faithful replica of report.html.j2) ---------- */
+  .b-card{background:#fff;border-radius:10px;padding:14px 16px;box-shadow:0 1px 3px rgba(0,0,0,.08);
+          display:flex;gap:14px;align-items:flex-start}
+  .b-rank{font-size:18px;font-weight:700;color:#98a1ad;width:34px;flex:none;text-align:right;padding-top:2px}
+  .b-main{flex:1;min-width:0}
+  .b-title{font-size:16px;font-weight:600;line-height:1.4}
+  .b-title a{color:#1a73e8}
+  .b-badge{display:inline-block;font-size:11px;border-radius:3px;padding:1px 6px;margin-left:6px;
+           vertical-align:2px;font-weight:400}
+  .b-badge.series{background:#e8f0fd;color:#1a56b8}
+  .b-badge.r18b{background:#fde8e8;color:#c0392b}
+  .b-badge.boost{background:#fff7e0;color:#b8860b}
+  .b-badge.source{background:#e9f7f1;color:#18794e}
+  .b-by{font-size:13px;color:#666;margin:3px 0 6px}
+  .b-tags{margin:4px 0 6px;display:flex;flex-wrap:wrap;gap:6px}
+  .b-tag{font-size:12px;background:#eef1f6;border-radius:4px;padding:2px 8px;color:#445}
+  .b-tag.r18t{background:#fde8e8;color:#c0392b}
+  .b-tagmanage{font-size:11px;border:1px dashed #c3ccd8;background:#fff;border-radius:4px;
+               padding:2px 8px;color:#667;line-height:1.4}
+  .b-stats{font-size:12px;color:#888}
+  .b-scorebox{width:150px;flex:none;text-align:right}
+  .b-tier{display:inline-block;font-size:14px;font-weight:700;border-radius:6px;padding:3px 10px}
+  .b-tier.t3{background:#e6f5e9;color:#1a8837}
+  .b-tier.t2{background:#e8f0fd;color:#1a56b8}
+  .b-tier.t1{background:#eef1f6;color:#8892a0}
+  .b-pct{font-size:11px;color:#98a1ad;margin-top:5px}
+  .b-fb{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+  .b-fb button{font-size:12px;border:1px solid #d8dde5;background:#fff;border-radius:6px;
+               padding:3px 10px;color:#556;white-space:nowrap}
+  .b-selbox{flex:none;margin-top:4px;width:16px;height:16px}
+
+  /* ---------- AFTER ---------- */
+  .a-card{
+    position:relative;background:var(--surface);border:1px solid var(--line);border-radius:var(--r);
+    padding:13px 15px 11px;box-shadow:var(--shadow);transition:border-color .15s, box-shadow .15s;
+  }
+  .a-card:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .a-card.kb{outline:2px solid var(--accent);outline-offset:2px}
+  .a-top{display:flex;gap:10px;align-items:flex-start}
+  .a-sel{flex:none;margin:3px 0 0;width:15px;height:15px;accent-color:var(--accent);cursor:pointer}
+  .a-rank{flex:none;font-size:12px;font-weight:700;color:var(--ink-3);width:20px;text-align:right;
+          padding-top:3px;font-variant-numeric:tabular-nums}
+  .a-head{flex:1;min-width:0}
+  .a-title{font-size:15px;font-weight:600;line-height:1.45;color:var(--ink);display:block}
+  .a-title:hover{color:var(--accent);text-decoration:none}
+  .a-meta{margin-top:4px;font-size:12px;color:var(--ink-2);display:flex;flex-wrap:wrap;
+          align-items:center;gap:0 6px}
+  .a-meta .dot{color:#c9d0da}
+  .a-meta .num{font-variant-numeric:tabular-nums}
+  .a-meta .r18{color:var(--bad);font-weight:600}
+  .a-tier{flex:none;font-size:12px;font-weight:700;border-radius:999px;padding:3px 10px;margin-top:1px}
+  .a-tier.t3{background:var(--ok-soft);color:var(--ok)}
+  .a-tier.t2{background:var(--accent-soft);color:var(--accent-ink)}
+  .a-tier.t1{background:#f1f3f6;color:#6b7480}
+
+  .a-tags{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}
+  .a-tag{font-size:12px;line-height:1.5;background:#f2f4f7;border-radius:5px;padding:2px 8px;color:#4a5563}
+  .a-tag.hit{background:var(--accent-soft);color:var(--accent-ink)}
+  .a-lbl{flex:none;font-size:11px;font-weight:600;color:var(--ink-3);letter-spacing:.02em}
+  .a-sep{flex:none;width:1px;height:13px;background:var(--line);margin:0 2px}
+  .a-more{font-size:12px;line-height:1.5;background:#fff;border:1px solid var(--line);border-radius:5px;
+          padding:1px 8px;color:var(--ink-2);cursor:pointer}
+  .a-more:hover{background:#f2f4f7}
+
+  .a-actions{display:flex;align-items:center;gap:8px;margin-top:9px;
+             padding-top:8px;border-top:1px solid var(--line-2)}
+  .a-seg{display:flex;flex:1;min-width:0;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+  .a-seg button{
+    flex:1;min-width:0;border:0;background:#fff;padding:5px 4px;font-size:12.5px;color:var(--ink-2);
+    cursor:pointer;border-right:1px solid var(--line-2);white-space:nowrap;
+    transition:background .12s,color .12s;
+  }
+  .a-seg button:last-child{border-right:0}
+  .a-seg button:hover{background:#f7f9fc;color:var(--ink)}
+  .a-seg button[aria-pressed="true"]{background:var(--accent-soft);color:var(--accent-ink);font-weight:600}
+  .a-seg button[data-v="like"][aria-pressed="true"]{background:var(--ok-soft);color:var(--ok)}
+  .a-seg button[data-v="dislike"][aria-pressed="true"]{background:var(--bad-soft);color:var(--bad)}
+  .a-tools{display:flex;gap:6px;flex:none}
+  .a-icon{
+    width:30px;height:30px;display:grid;place-items:center;border:1px solid var(--line);border-radius:8px;
+    background:#fff;cursor:pointer;font-size:13px;line-height:1;padding:0;color:var(--ink-2);
+    font-family:"Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",system-ui,sans-serif;
+  }
+  .a-icon:hover{background:#f7f9fc;border-color:#d3dae4}
+  .a-icon[aria-pressed="true"]{background:var(--accent-soft);border-color:#bcd4f7;color:var(--accent-ink)}
+
+  /* processed state */
+  .a-done{display:none;align-items:center;gap:10px;font-size:13px;color:var(--ink-2)}
+  .a-done .ok{color:var(--ok);font-weight:600}
+  .a-done button{border:0;background:none;color:var(--accent);cursor:pointer;font-size:12.5px;padding:0;text-decoration:underline}
+  .a-card.done{padding-top:11px;padding-bottom:11px;background:var(--surface-2);border-style:dashed}
+  .a-card.done .a-top,.a-card.done .a-tags,.a-card.done .a-why,.a-card.done .a-actions{display:none}
+  .a-card.done .a-done{display:flex}
+
+  /* ---------- phone preview ---------- */
+  .phone-wrap{display:flex;gap:28px;align-items:flex-start;margin-top:14px;flex-wrap:wrap}
+  .phone{
+    width:390px;flex:none;background:#fff;border:10px solid #20262e;border-radius:34px;
+    padding:12px;box-shadow:0 18px 40px rgba(16,32,54,.18);
+  }
+  .phone-inner{background:#f0f2f5;border-radius:24px;padding:12px;max-height:640px;overflow:auto}
+  .phone .a-card{padding:11px 12px 10px;border-radius:11px}
+  .phone .a-title{font-size:15px}
+  .phone .a-rank{display:none}
+  .phone .a-seg button{font-size:11px;padding:8px 2px}
+  .phone .a-icon{width:34px;height:34px}
+  .phone .a-actions{gap:6px}
+  .phone-note{flex:1;min-width:220px;font-size:13px;color:var(--ink-2)}
+  .phone-note ul{margin:8px 0 0;padding-left:18px}
+  .phone-note li{margin:5px 0}
+
+  /* ---------- changelog ---------- */
+  .changelog{margin-top:34px}
+  .changelog h2{font-size:15px;margin:0 0 12px}
+  table{width:100%;border-collapse:collapse;background:#fff;border:1px solid var(--line);
+        border-radius:var(--r);overflow:hidden;font-size:13px}
+  th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line-2);vertical-align:top}
+  th{background:var(--surface-2);font-size:12px;color:var(--ink-2);font-weight:600}
+  tr:last-child td{border-bottom:0}
+  td.n{width:34px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+  .tagp{display:inline-block;font-size:11px;font-weight:600;border-radius:4px;padding:1px 6px}
+  .tagp.p0{background:var(--bad-soft);color:var(--bad)}
+  .tagp.p1{background:var(--warn-soft);color:var(--warn)}
+  .tagp.p2{background:#f1f3f6;color:var(--ink-2)}
+  td code{font:12px/1.4 ui-monospace,Consolas,monospace;background:#f4f6f9;padding:1px 5px;border-radius:4px}
+
+  /* ---------- toast ---------- */
+  .toast{
+    position:fixed;left:50%;bottom:24px;transform:translate(-50%,20px);opacity:0;pointer-events:none;
+    background:#1f2933;color:#fff;border-radius:10px;padding:11px 16px;font-size:13px;
+    display:flex;align-items:center;gap:14px;box-shadow:0 8px 28px rgba(0,0,0,.28);
+    transition:opacity .18s, transform .18s;z-index:50;
+  }
+  .toast.on{opacity:1;transform:translate(-50%,0);pointer-events:auto}
+  .toast button{border:0;background:none;color:#8ab4f8;font-weight:600;cursor:pointer;font-size:13px;padding:0}
+
+  @media (max-width:720px){
+    .metrics{grid-template-columns:repeat(2,1fr)}
+    .phone{width:100%;max-width:390px}
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="hero">
+    <div class="eyebrow">UI review · 2026-10-22</div>
+    <h1>报告页改造提案：把「卡片墙」变成「处理队列」</h1>
+    <p>
+      现状每屏只能看 3～4 部作品，50 部要滚 10 屏以上；真正需要的动作（评分）被 5 个等权按钮摊薄，
+      而每张卡里 16% 的标签是「中文 / 中国语 / Chinese」这类与口味无关的元数据。
+      下面是同一批真实数据、同一批真实分数下的改版效果，可直接切换对比。
+    </p>
+    <div class="seg-view" role="tablist" aria-label="对比视图">
+      <button role="tab" data-view="after" aria-selected="true">改版后</button>
+      <button role="tab" data-view="before" aria-selected="false">现状</button>
+    </div>
+  </header>
+
+  <section class="metrics" aria-label="关键指标">
+    <div class="metric">
+      <div class="k">单卡高度</div>
+      <div class="v"><span class="now" id="m-h-now">—</span><span class="new" id="m-h-new">—</span><span class="d" id="m-h-d"></span></div>
+    </div>
+    <div class="metric">
+      <div class="k">首屏可见（800px）</div>
+      <div class="v"><span class="now" id="m-c-now">—</span><span class="new" id="m-c-new">—</span><span class="d" id="m-c-d"></span></div>
+    </div>
+    <div class="metric">
+      <div class="k">每卡标签 chip</div>
+      <div class="v"><span class="now" id="m-t-now">—</span><span class="new" id="m-t-new">—</span><span class="d" id="m-t-d"></span></div>
+    </div>
+    <div class="metric">
+      <div class="k">操作区高度</div>
+      <div class="v"><span class="now" id="m-b-now">—</span><span class="new" id="m-b-new">—</span><span class="d" id="m-b-d"></span></div>
+    </div>
+  </section>
+
+  <div class="stage-head">
+    <h2 id="stage-title">改版后 · 推荐面板前 6 部（真实数据）</h2>
+    <div class="hint" id="stage-hint">
+      <kbd>J</kbd> <kbd>K</kbd> 移动 · <kbd>1</kbd>–<kbd>4</kbd> 评分 · <kbd>B</kbd> 稍后 · <kbd>X</kbd> 勾选
+    </div>
+  </div>
+
+  <div class="stage">
+    <div class="stage-list" id="list"></div>
+  </div>
+
+  <section class="phone-wrap">
+    <div class="phone">
+      <div class="phone-inner" id="phone-list"></div>
+    </div>
+    <div class="phone-note">
+      <strong>手机版同一套结构</strong>
+      <ul>
+        <li>评分的四档收进一个分段控件，语义就是「四选一」，不再是四个并列按钮。</li>
+        <li>标签默认 4 个 + 展开，30 个标签的作品不再把卡片撑到半屏。</li>
+        <li>带「命中」标记的标签是模型的正贡献特征，直接回答「为什么推给我」。</li>
+        <li>R-18 从彩色徽章降级为元数据里的一个词——它出现在 76% 的卡片上，本来就是常量。</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="changelog">
+    <h2>改动清单</h2>
+    <table>
+      <thead><tr><th class="n">#</th><th>改动</th><th>为什么</th><th>优先级</th></tr></thead>
+      <tbody>
+        <tr><td class="n">1</td><td>操作区从右侧 150px 竖栏改为卡片底部单行分段控件</td><td>现状右侧栏占卡片高度 86%，且 5 个按钮换行成 1/2/1/1 参差不齐</td><td><span class="tagp p0">P0</span></td></tr>
+        <tr><td class="n">2</td><td>标签默认展示 4 个 + <code>+N</code> 展开</td><td>平均 10.2 个、最多 30 个 chip，是卡片变高的主因</td><td><span class="tagp p0">P0</span></td></tr>
+        <tr><td class="n">3</td><td>元数据标签（R-18 / 中文 / 中国语…）移出 chip 行，并入作者行</td><td>占全部 chip 的 16%，且与口味无关；训练侧已排除，展示侧却全量渲染</td><td><span class="tagp p0">P0</span></td></tr>
+        <tr><td class="n">4</td><td>标签行前段标注「命中」，放模型 top-3 正贡献标签</td><td>解释「为什么推我」，替代无信息量的「优于本次 100% 候选」</td><td><span class="tagp p0">P0</span></td></tr>
+        <tr><td class="n">5</td><td>评分后卡片折叠为一行，附 6 秒撤销</td><td>👎/🚫 是粘性标签，误点无法降级；且处理完的卡片应退出视野</td><td><span class="tagp p0">P0</span></td></tr>
+        <tr><td class="n">6</td><td>键盘 j/k + 1–4</td><td>50 部一批，鼠标移动 50 次 × 5 个目标是最慢的环节</td><td><span class="tagp p1">P1</span></td></tr>
+        <tr><td class="n">7</td><td>去掉「优于本次 X% 候选」，只留档位</td><td>rank 经 MMR 多样性重排后与分数序不一致，第 2 名也会显示 100%</td><td><span class="tagp p1">P1</span></td></tr>
+        <tr><td class="n">8</td><td>空选时禁用批量按钮；alert 改行内 toast</td><td>alert 阻塞、手机上尤其难用</td><td><span class="tagp p1">P1</span></td></tr>
+        <tr><td class="n">9</td><td>桌面模板补 <code>&lt;meta name="viewport"&gt;</code></td><td>当前桌面模板缺这一行，手机直接打开局域网根地址会看到缩小版桌面</td><td><span class="tagp p1">P1</span></td></tr>
+        <tr><td class="n">10</td><td>四份卡片模板收敛为一个 Jinja macro</td><td>桌面/手机 × 推荐/订阅 = 4 份重复 markup，改一处要改四处</td><td><span class="tagp p2">P2</span></td></tr>
+      </tbody>
+    </table>
+  </section>
+</div>
+
+<div class="toast" id="toast"><span id="toast-msg"></span><button id="toast-undo">撤销</button></div>
+
+<script>
+/* ============ 真实数据：来自 data/report.html 前 6 部作品 ============ */
+var CARDS = [
+ {id:28302293,title:"清冷千金的母畜指南4 母狗扮演的考核",author:"lin毋宁",author_likes:0,
+  tags:["R-18", "中文", "中国语", "Chinese", "中國語", "中国語", "户外", "露出", "反差", "调教", "中出", "外射", "内射", "深喉", "腿控", "爆乳", "乳头高潮", "寸止", "痴女", "即堕", "母猪", "捆绑", "束缚", "SM", "骚货", "贱婊", "媚肉", "足控", "足交", "改造"],
+  text_length:17803,bookmarks:1076,views:10165,r18:true,series:"",tier:"强推",why:["爆乳", "即堕", "内射"]},
+ {id:29175698,title:"换身玉佩，憧憬老师的我意外与她交换身体",author:"薇欧拉大王",author_likes:0,
+  tags:["R-18", "入れ替わり", "人生交換", "换身", "立場逆転", "TSF", "女体化", "他者変身", "性转", "精神女性化", "性转换", "老师"],
+  text_length:42097,bookmarks:906,views:7872,r18:true,series:"",tier:"强推",why:["立場逆転", "换身", "TSF"]},
+ {id:28389390,title:"《人偶女仆》第一章",author:"Kurohamio",author_likes:0,
+  tags:["R-18G", "汗だく", "束腰", "闷热", "无热不欢", "kigurumi", "重ね着", "多层", "乳胶", "里百合"],
+  text_length:3061,bookmarks:356,views:5865,r18:true,series:"《人偶女仆》",tier:"可看",why:["乳胶", "多层", "汗だく"]},
+ {id:28376270,title:"第一章：贴身女仆",author:"Ricardo",author_likes:0,
+  tags:["latex", "紧身衣", "乳胶", "科幻", "小说", "触手", "rubber"],
+  text_length:63543,bookmarks:461,views:6960,r18:false,series:"时代公司",tier:"可看",why:["触手", "乳胶", "紧身衣"]},
+ {id:29011515,title:"20雪柔",author:"郭宇",author_likes:0,
+  tags:["R-18", "中文", "纯爱", "R18", "逆推", "调教", "恋足", "女性上位", "SM"],
+  text_length:4846,bookmarks:14,views:519,r18:true,series:"被双性恋抖s女友调教的日常",tier:"略过",why:["逆推", "纯爱", "恋足"]},
+ {id:29246293,title:"萝莉魅魔洛琪丝酱和猫娘音云酱的催眠调教与常识改写时间～",author:"是秀秀喵～",author_likes:0,
+  tags:["R-18", "洛琪丝", "泉音云", "萝莉", "猫娘", "魅魔", "魔法少女", "催眠", "百合", "常识改写"],
+  text_length:13193,bookmarks:89,views:544,r18:true,series:"雪梦小姐的原创的本子记录集喵",tier:"略过",why:["魅魔", "催眠", "魔法少女"]}
+];
+
+/* ============ 工具 ============ */
+var META_TAGS = {"R-18":1,"R-18G":1,"R18":1,"R18G":1,"中文":1,"中国语":1,"中國語":1,"中国語":1,"Chinese":1,
+                 "简中":1,"短篇":1,"短編":1,"長編":1,"連載":1,"完結":1,"創作":1,"オリジナル":1};
+function isMeta(t){ return !!META_TAGS[t]; }
+function fmtNum(n){ return n >= 10000 ? (n/10000).toFixed(1)+" 万" : String(n); }
+function fmtLen(n){ return n >= 10000 ? (n/10000).toFixed(1)+" 万字" : n+" 字"; }
+// series_title 有时自带书名号（《人偶女仆》），再包一层会变成《《…》》
+function fmtSeries(s){ s = String(s); return /^[《（(]/.test(s) ? esc(s) : '《' + esc(s) + '》'; }
+function esc(s){ return String(s).replace(/[&<>"]/g, function(c){
+  return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]; }); }
+
+/* ============ 渲染：改版后 ============ */
+var VISIBLE_TAGS = 4;
+function renderAfter(list, el){
+  el.innerHTML = list.map(function(it, i){
+    var content = it.tags.filter(function(t){ return !isMeta(t); });
+    var meta = it.tags.filter(isMeta);
+    var hits = (it.why || []).filter(function(t){ return content.indexOf(t) >= 0; });
+    var others = content.filter(function(t){ return hits.indexOf(t) < 0; });
+    var budget = Math.max(2, VISIBLE_TAGS - hits.length);
+    var shown = others.slice(0, budget);
+    var rest = others.length - shown.length;
+    var tierCls = it.tier === "强推" ? "t3" : (it.tier === "可看" ? "t2" : "t1");
+    var metaBits = ['<span>' + esc(it.author) + '</span>'];
+    if (it.series) metaBits.push('<span>系列' + fmtSeries(it.series) + '</span>');
+    if (meta.indexOf("R-18") >= 0) metaBits.push('<span class="r18">R-18</span>');
+    metaBits.push('<span class="num">' + fmtLen(it.text_length) + '</span>');
+    metaBits.push('<span class="num">♥ ' + fmtNum(it.bookmarks) + '</span>');
+    metaBits.push('<span class="num">👁 ' + fmtNum(it.views) + '</span>');
+    return ''
+    + '<article class="a-card" tabindex="0" data-id="' + it.id + '">'
+    +   '<div class="a-done"><span class="ok" data-done-msg>✓ 已标记</span>'
+    +     '<button type="button" data-undo>撤销</button></div>'
+    +   '<div class="a-top">'
+    +     '<input type="checkbox" class="a-sel" aria-label="选择《' + esc(it.title) + '》">'
+    +     '<span class="a-rank">' + (i + 1) + '</span>'
+    +     '<div class="a-head">'
+    +       '<a class="a-title" href="#" data-open>' + esc(it.title) + '</a>'
+    +       '<div class="a-meta">' + metaBits.join('<span class="dot">·</span>') + '</div>'
+    +     '</div>'
+    +     '<span class="a-tier ' + tierCls + '">' + it.tier + '</span>'
+    +   '</div>'
+    +   '<div class="a-tags">'
+    +     (hits.length ? '<span class="a-lbl">命中</span>' : '')
+    +     hits.map(function(t){ return '<span class="a-tag hit">' + esc(t) + '</span>'; }).join("")
+    +     (hits.length && others.length ? '<span class="a-sep"></span>' : '')
+    +     shown.map(function(t){ return '<span class="a-tag">' + esc(t) + '</span>'; }).join("")
+    +     (rest > 0 ? '<button type="button" class="a-more" data-more>+' + rest + '</button>' : "")
+    +     '<span class="a-tags-rest" hidden>'
+    +       others.slice(budget).map(function(t){ return '<span class="a-tag">' + esc(t) + '</span>'; }).join("")
+    +     '</span>'
+    +   '</div>'
+    +   '<div class="a-actions">'
+    +     '<div class="a-seg" role="group" aria-label="评分">'
+    +       '<button type="button" data-v="like" aria-pressed="false">👍 喜欢</button>'
+    +       '<button type="button" data-v="mid" aria-pressed="false">😐 一般</button>'
+    +       '<button type="button" data-v="dislike" aria-pressed="false">👎 不喜欢</button>'
+    +       '<button type="button" data-v="ni" aria-pressed="false">🚫 不感兴趣</button>'
+    +     '</div>'
+    +     '<div class="a-tools">'
+    +       '<button type="button" class="a-icon" data-later aria-pressed="false" title="稍后再看（加入 pixiv 标记）" aria-label="稍后再看">🔖</button>'
+    +       '<button type="button" class="a-icon" data-tags title="管理标签屏蔽" aria-label="管理标签屏蔽">🏷</button>'
+    +     '</div>'
+    +   '</div>'
+    + '</article>';
+  }).join("");
+}
+
+/* ============ 渲染：现状（复刻 report.html.j2） ============ */
+function renderBefore(list, el){
+  el.innerHTML = list.map(function(it, i){
+    var tierCls = it.tier === "强推" ? "t3" : (it.tier === "可看" ? "t2" : "t1");
+    var badges = '';
+    if (it.series) badges += '<span class="b-badge series">系列</span>';
+    if (it.r18) badges += '<span class="b-badge r18b">R-18</span>';
+    badges += '<span class="b-badge source">推荐流</span>';
+    return ''
+    + '<div class="b-card">'
+    +   '<input type="checkbox" class="b-selbox" aria-label="选择">'
+    +   '<div class="b-rank">' + (i + 1) + '</div>'
+    +   '<div class="b-main">'
+    +     '<div class="b-title"><a href="#" data-open>' + esc(it.title) + '</a>' + badges + '</div>'
+    +     '<div class="b-by">作者：' + esc(it.author) + '</div>'
+    +     '<div class="b-tags">'
+    +       it.tags.map(function(t){
+              return '<span class="b-tag' + (t === "R-18" ? ' r18t' : '') + '">' + esc(t) + '</span>';
+            }).join("")
+    +       '<button type="button" class="b-tagmanage">🏷 屏蔽标签</button>'
+    +     '</div>'
+    +     '<div class="b-stats">' + it.text_length + ' 字 ｜ 收藏 '
+    +       it.bookmarks + ' ｜ 浏览 ' + it.views + (it.series ? ' ｜ 系列《' + esc(it.series) + '》' : '') + '</div>'
+    +   '</div>'
+    +   '<div class="b-scorebox">'
+    +     '<span class="b-tier ' + tierCls + '">' + it.tier + '</span>'
+    +     '<div class="b-pct">优于本次 100% 候选</div>'
+    +     '<div class="b-fb">'
+    +       '<button type="button">🔖 稍后再看</button>'
+    +       '<button type="button">👍 喜欢</button>'
+    +       '<button type="button">😐 一般</button>'
+    +       '<button type="button">👎 不喜欢</button>'
+    +       '<button type="button">🚫 不感兴趣</button>'
+    +     '</div>'
+    +   '</div>'
+    + '</div>';
+  }).join("");
+}
+
+/* ============ 视图切换 ============ */
+var listEl = document.getElementById("list");
+var phoneEl = document.getElementById("phone-list");
+var current = "after";
+
+function paint(){
+  if (current === "after") {
+    renderAfter(CARDS, listEl);
+    renderAfter(CARDS.slice(0, 2), phoneEl);
+    document.getElementById("stage-title").textContent = "改版后 · 推荐面板前 6 部（真实数据）";
+    document.getElementById("stage-hint").innerHTML =
+      '<kbd>J</kbd> <kbd>K</kbd> 移动 · <kbd>1</kbd>–<kbd>4</kbd> 评分 · <kbd>B</kbd> 稍后 · <kbd>X</kbd> 勾选';
+  } else {
+    renderBefore(CARDS, listEl);
+    renderBefore(CARDS.slice(0, 2), phoneEl);
+    document.getElementById("stage-title").textContent = "现状 · 同一批作品（report.html.j2 原样复刻）";
+    document.getElementById("stage-hint").textContent = "共 6 部 · 仅为前 6 部，实际报告 50 部 + 订阅 300 部";
+  }
+}
+
+document.querySelectorAll(".seg-view button").forEach(function(b){
+  b.addEventListener("click", function(){
+    current = b.dataset.view;
+    document.querySelectorAll(".seg-view button").forEach(function(x){
+      x.setAttribute("aria-selected", String(x === b));
+    });
+    paint();
+  });
+});
+
+/* ============ 交互：改版后 ============ */
+listEl.addEventListener("click", function(e){
+  var card = e.target.closest(".a-card");
+  if (!card) return;
+
+  var more = e.target.closest("[data-more]");
+  if (more) {                                   // 展开全部标签
+    card.querySelector(".a-tags-rest").hidden = false;
+    more.remove();
+    return;
+  }
+  if (e.target.closest("[data-open]")) {        // 演示页不真跳转
+    e.preventDefault();
+    return;
+  }
+  var undo = e.target.closest("[data-undo]");
+  if (undo) { resetCard(card); return; }
+
+  var v = e.target.closest("[data-v]");
+  if (v) { rate(card, v.dataset.v); return; }
+
+  var later = e.target.closest("[data-later]");
+  if (later) {
+    later.setAttribute("aria-pressed", later.getAttribute("aria-pressed") === "true" ? "false" : "true");
+    toast(later.getAttribute("aria-pressed") === "true" ? "已加入 pixiv「标记」" : "已取消标记", null);
+    return;
+  }
+  var tags = e.target.closest("[data-tags]");
+  if (tags) { toast("标签管理弹窗（原型未实现）", null); }
+});
+
+var VERDICT = {like:"喜欢", mid:"一般", dislike:"不喜欢", ni:"不感兴趣"};
+
+function rate(card, v){
+  var prev = card.dataset.done ? card.dataset.done : null;
+  card.dataset.done = v;
+  card.classList.add("done");
+  card.querySelector("[data-done-msg]").textContent = "✓ 已标记「" + VERDICT[v] + "」";
+  toast("已记录「" + VERDICT[v] + "」· 下次 train.py 生效", function(){ resetCard(card, prev); });
+}
+
+function resetCard(card, restoreTo){
+  card.classList.remove("done");
+  delete card.dataset.done;
+  card.querySelectorAll("[data-v]").forEach(function(b){
+    b.setAttribute("aria-pressed", String(restoreTo && b.dataset.v === restoreTo));
+  });
+}
+
+/* ============ toast + 撤销 ============ */
+var toastEl = document.getElementById("toast");
+var toastMsg = document.getElementById("toast-msg");
+var toastBtn = document.getElementById("toast-undo");
+var toastTimer = null, undoFn = null;
+
+function toast(msg, onUndo){
+  toastMsg.textContent = msg;
+  undoFn = onUndo;
+  toastBtn.style.display = onUndo ? "" : "none";
+  toastEl.classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function(){ toastEl.classList.remove("on"); }, onUndo ? 6000 : 2600);
+}
+toastBtn.addEventListener("click", function(){
+  if (undoFn) undoFn();
+  toastEl.classList.remove("on");
+  clearTimeout(toastTimer);
+});
+
+/* ============ 键盘 ============ */
+var kbIndex = -1;
+document.addEventListener("keydown", function(e){
+  if (current !== "after") return;
+  if (e.target.matches("input, textarea")) return;
+  var cards = [].slice.call(listEl.querySelectorAll(".a-card"));
+  var k = e.key.toLowerCase();
+
+  if (k === "j" || k === "k") {
+    kbIndex = k === "j" ? Math.min(cards.length - 1, kbIndex + 1) : Math.max(0, kbIndex - 1);
+    cards.forEach(function(c, i){ c.classList.toggle("kb", i === kbIndex); });
+    cards[kbIndex].scrollIntoView({block:"nearest", behavior:"smooth"});
+    return;
+  }
+  if (kbIndex < 0) return;
+  var card = cards[kbIndex];
+  var map = {"1":"like","2":"mid","3":"dislike","4":"ni"};
+  if (map[k]) { e.preventDefault(); rate(card, map[k]); }
+  else if (k === "x") {
+    var box = card.querySelector(".a-sel");
+    box.checked = !box.checked;
+  }
+  else if (k === "b") { card.querySelector("[data-later]").click(); }
+});
+
+/* ============ 指标：离屏测量两种版式 ============ */
+function measure(){
+  var probe = document.createElement("div");
+  probe.style.cssText = "position:absolute;left:-9999px;top:0;width:848px;visibility:hidden";
+  document.body.appendChild(probe);
+
+  var a = document.createElement("div");
+  a.className = "stage-list";
+  probe.appendChild(a);
+  renderBefore(CARDS, a);
+  var bh = [].slice.call(a.children).map(function(c){ return c.getBoundingClientRect().height; });
+  var bChips = CARDS.reduce(function(s, it){ return s + it.tags.length; }, 0) / CARDS.length;
+  var bFb = a.querySelector(".b-fb");
+  var bFbH = Math.round(bFb.getBoundingClientRect().height);
+  a.innerHTML = "";
+
+  renderAfter(CARDS, a);
+  var ah = [].slice.call(a.children).map(function(c){ return c.getBoundingClientRect().height; });
+  var aChips = CARDS.reduce(function(s, it){
+    var content = it.tags.filter(function(t){ return !isMeta(t); });
+    var hits = (it.why || []).filter(function(t){ return content.indexOf(t) >= 0; });
+    var others = content.filter(function(t){ return hits.indexOf(t) < 0; });
+    return s + hits.length + Math.min(Math.max(2, VISIBLE_TAGS - hits.length), others.length);
+  }, 0) / CARDS.length;
+  var aAct = Math.round(a.querySelector(".a-actions").getBoundingClientRect().height);
+  probe.remove();
+
+  var avgB = Math.round(bh.reduce(function(x, y){ return x + y; }, 0) / bh.length);
+  var avgA = Math.round(ah.reduce(function(x, y){ return x + y; }, 0) / ah.length);
+  var perB = Math.max(1, Math.floor(800 / avgB));
+  var perA = Math.max(1, Math.floor(800 / avgA));
+
+  set("m-h", avgB + "px", avgA + "px", Math.round((avgA - avgB) / avgB * 100));
+  set("m-c", perB + " 部", perA + " 部", Math.round((perA - perB) / perB * 100));
+  set("m-t", bChips.toFixed(1), aChips.toFixed(1), Math.round((aChips - bChips) / bChips * 100));
+  set("m-b", bFbH + "px", aAct + "px", Math.round((aAct - bFbH) / bFbH * 100));
+}
+function set(id, now, nowV, pct){
+  document.getElementById(id + "-now").textContent = now;
+  document.getElementById(id + "-new").textContent = nowV;
+  var d = document.getElementById(id + "-d");
+  if (pct === null) { d.textContent = ""; return; }
+  d.textContent = (pct > 0 ? "+" : "") + pct + "%";
+  d.className = "d" + (pct > 0 ? " up" : "");
+}
+
+paint();
+requestAnimationFrame(measure);
+</script>
+</body>
+</html>

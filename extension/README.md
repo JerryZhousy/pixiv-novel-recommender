@@ -29,6 +29,9 @@
   `config.yaml` 的 `output.password`（留空时见服务器启动横幅打印的密码，或
   `data/password` 文件的内容；固定不变，填一次即可）。密码保存在本机插件的
   `chrome.storage.local` 里，不写进源码，改动即时生效，无需重载插件
+- **测试连接**：填完密码点一下「测试连接」——它用空 id 列表调一次
+  `/api/impression`（服务端会校验密码但不写任何数据），直接告诉你三种情况：
+  已连通 / 密码不对（403）/ 连不上服务器。以前只能等上报静默失败才发现配错了
 - **端口**：与 `config.yaml` 的 `output.serve_port` 保持一致（默认 8765）；改了端口需
   同步修改 `background.js` 顶部的 `ENDPOINT` 并重新加载插件
 

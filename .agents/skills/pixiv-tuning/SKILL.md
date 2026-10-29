@@ -47,7 +47,8 @@ description: 诊断和调优 Pixiv 小说推荐器的模型质量：解读 train
 说明当前数据量下口味塔没有净增益。处理：继续积累显式反馈（👍👎）和收藏数据后
 重跑；数据多了仍不行，就接受单模型（`train.model: logreg`）。不要为了"让两塔被
 保存"去调 `two_tower.fixed_fallback: false`——学习组合器在 OOF 上占优但留出段
-更差（分布漂移误导 OOF 选择），固定等权融合是实测更稳健的默认值。
+更差（分布漂移误导 OOF 选择）；固定权重融合（`two_tower.taste_weight`，默认 0.5）
+是实测更稳健的默认值。
 
 ### 症状 C：报告推荐"感觉不准"但指标正常
 
@@ -75,7 +76,7 @@ description: 诊断和调优 Pixiv 小说推荐器的模型质量：解读 train
 | 改什么 | 生效条件 |
 |---|---|
 | `recommend.blocked_tags` / `boost_tags` / `min_score` / `diversity` / 订阅标签 | 只影响之后的报告，**不需要重训** |
-| `train.negative_weights` / `train.model` / `caption_features` / `top_authors` / `logreg_c` | 需要 `python train.py` |
+| `train.negative_weights` / `train.model` / `caption_features` / `top_authors` / `logreg_c` / `pref_smoothing_*` / `two_tower.taste_weight` | 需要 `python train.py` |
 | `collect.*`（老化窗口、negative_ratio、only_chinese 等） | 需要重新 `collect_data.py`；只影响之后采集/转负，不追溯清理已入库数据 |
 
 ## 权重与标签语义

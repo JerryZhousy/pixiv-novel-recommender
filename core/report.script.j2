@@ -1,89 +1,38 @@
 // 打分页共享脚本：由 report.html.j2（电脑版）和 report.mobile.html.j2（手机版）
 // 通过 jinja include 引入到各自的 <script> 标签内。本文件是 jinja 模板，
 // JS 代码里不能出现 jinja 定界符序列（双花括号等），否则渲染时会解析出错。
-// 页面需提供的元素：#selall（全选框，可省略）、#selcount（已选计数）、
-// .selbox（作品勾选框）、.fb（单部作品的按钮组容器）。
-// 「推荐」与「订阅标签」是两个可切换面板（.panel，id=panel-rec / panel-sub），
-// 批量选择只作用于当前可见面板，避免误选到另一个页面里看不见的作品。
-// 手机版按钮是"emoji + 文字"两行结构（文字在 .t span 里），电脑版是纯文本按钮；
-// 读写按钮文字统一走 btnText/setBtnText，两种结构都兼容。
+//
+// 页面需提供：#selall（全选框，可省略）、#selcount（已选计数）、#filter（筛选框，
+// 可省略）、#toast/#toast-msg/#toast-undo（提示条）、.card/.selbox/[data-v]/
+// [data-later]/[data-more]/[data-undo]。#tagmodal 供标签屏蔽弹窗使用。
+//
+// 卡片是服务端渲染好的静态 HTML，交互全部走**事件委托**：350 张卡不用挂 350×N 个
+// 监听器，筛选/展开/打分也不会因为 DOM 变化而丢失绑定。
+
+/* ================= 基础工具 ================= */
+
 function activePanel() {
   return document.querySelector('.panel.active') || document.body;
 }
-var selAll = document.getElementById('selall');
-if (selAll) {
-  selAll.addEventListener('change', function () {
-    activePanel().querySelectorAll('.selbox').forEach(function (c) { c.checked = selAll.checked; });
-    updateSelCount();
-  });
-}
-document.querySelectorAll('.selbox').forEach(function (c) {
-  c.addEventListener('change', updateSelCount);
-});
-document.querySelectorAll('.tab').forEach(function (t) {
-  t.addEventListener('click', function () { switchPanel(t.dataset.panel); });
-});
-function switchPanel(name) {
-  document.querySelectorAll('.panel').forEach(function (p) {
-    p.classList.toggle('active', p.id === 'panel-' + name);
-  });
-  document.querySelectorAll('.tab').forEach(function (t) {
-    t.classList.toggle('active', t.dataset.panel === name);
-  });
-  syncSelAll();
-  updateSelCount();
-}
-function syncSelAll() {
-  if (!selAll) return;
-  var boxes = activePanel().querySelectorAll('.selbox');
-  var checked = activePanel().querySelectorAll('.selbox:checked');
-  selAll.checked = boxes.length > 0 && boxes.length === checked.length;
-}
-function btnText(btn) {
-  var t = btn.querySelector('.t');
-  return t ? t.textContent : btn.textContent;
-}
-function setBtnText(btn, s) {
-  var t = btn.querySelector('.t');
-  if (t) { t.textContent = s; } else { btn.textContent = s; }
-}
-function updateSelCount() {
-  var n = activePanel().querySelectorAll('.selbox:checked').length;
-  var el = document.getElementById('selcount');
-  if (el) el.textContent = '已选 ' + n + ' 部';
-}
-function getSelectedIds() {
-  return Array.prototype.map.call(
-    activePanel().querySelectorAll('.selbox:checked'),
-    function (c) { return parseInt(c.dataset.id, 10); });
-}
+
 function kindLabel(kind) {
   return kind === 'like' ? '喜欢' : (kind === 'mid' ? '一般'
     : (kind === 'dislike' ? '不喜欢' : '不感兴趣'));
 }
-function reportRead(a) {
-  // 点开作品链接 = "去 pixiv 读了"，比插件曝光更强的信号（老化后转已读未收藏）。
-  // 用 sendBeacon 异步上报，不阻塞跳转；静态文件打开时静默失败。
-  try {
-    var id = parseInt(a.dataset.id, 10);
-    if (!id) { return; }
-    var payload = JSON.stringify({ novel_id: id });
-    if (navigator.sendBeacon) {
-      navigator.sendBeacon('/api/click',
-        new Blob([payload], { type: 'application/json' }));
-    } else {
-      fetch('/api/click', { method: 'POST', keepalive: true,
-        headers: { 'Content-Type': 'application/json' }, body: payload });
-    }
-  } catch (e) {}
+
+// 可见卡片（筛选隐藏的不算）：批量选择、全选、键盘导航都只看可见的
+function visibleCards() {
+  return Array.prototype.filter.call(
+    activePanel().querySelectorAll('.card'),
+    function (c) { return !c.hidden; });
 }
-function openRead(a) {
-  // 作品链接在新窗口打开；打开成功则阻止默认导航（避免又开一个新标签）
-  reportRead(a);
-  var w = null;
-  try { w = window.open(a.href, '_blank', 'noopener'); } catch (e) {}
-  return w ? false : true;   // 被弹窗拦截时回退到 <a target="_blank"> 的默认行为
+
+function visibleBoxes() {
+  return Array.prototype.filter.call(
+    activePanel().querySelectorAll('.selbox'),
+    function (b) { return !b.closest('.card').hidden; });
 }
+
 function postJSON(url, body) {
   return fetch(url, {
     method: 'POST',
@@ -106,66 +55,508 @@ function postJSON(url, body) {
                     + '且手机与电脑连的是同一个 Wi-Fi');
   });
 }
-function sendBatch(kind) {
-  var ids = getSelectedIds();
-  if (!ids.length) { alert('请先勾选作品（可点"全选"）'); return; }
-  postJSON('/api/feedback_batch', { ids: ids, verdict: kind })
-    .then(function (d) {
-      activePanel().querySelectorAll('.selbox:checked').forEach(function (c) { c.checked = false; });
-      if (selAll) selAll.checked = false;
-      updateSelCount();
-      document.getElementById('selcount').textContent =
-        '✔ 已对 ' + d.updated + ' 部作品标记「' + kindLabel(kind) + '」（下次 train.py 生效）';
-    })
-    .catch(function (e) { alert('批量操作失败：' + e.message); });
+
+/* ================= 提示条（替代 alert） ================= */
+// alert() 会阻塞页面、样式不可控，手机上还会占满屏幕顶部；所有结果/错误改走
+// 底部提示条，打分成功时它同时承载"撤销"入口。
+
+var toastEl = document.getElementById('toast');
+var toastMsg = document.getElementById('toast-msg');
+var toastBtn = document.getElementById('toast-undo');
+var toastTimer = null;
+var toastUndo = null;
+
+function hideToast() {
+  if (!toastEl) return;
+  toastEl.classList.remove('on');
+  setTimeout(function () { if (!toastEl.classList.contains('on')) toastEl.hidden = true; }, 200);
 }
-function sendFb(btn) {
-  var id = btn.dataset.id, v = btn.dataset.v;
-  postJSON('/api/feedback', {novel_id: parseInt(id, 10), verdict: v})
-    .then(function (d) { markRecorded(btn, v); })
-    .catch(function (e) { alert('保存失败：' + e.message); });
+
+function toast(msg, undoFn) {
+  if (!toastEl) { return; }
+  toastMsg.textContent = msg;
+  toastUndo = undoFn || null;
+  toastBtn.hidden = !undoFn;
+  toastBtn.textContent = '撤销';    // 睡眠倒计时会临时改成「取消」，这里恢复默认文案
+  toastEl.hidden = false;
+  // 先让浏览器应用 hidden=false，再加 .on，否则 transition 不会触发。
+  // 用强制回流而不是 requestAnimationFrame：后台标签页/无头环境里 rAF 可能被节流，
+  // 提示条会一直停在"还没滑出来"的状态。
+  void toastEl.offsetWidth;
+  toastEl.classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(hideToast, undoFn ? 6000 : 2800);
 }
-function markRecorded(btn, v) {
-  var box = btn.closest('.fb');
-  box.querySelectorAll('button').forEach(function (b) {
-    b.classList.remove('on-like', 'on-dislike', 'on-mid', 'on-ni', 'on-bm');
-    if (b.dataset.v) {  // 恢复打分按钮原文字（不动 🔖 稍后再看），改主意时旧档位不留"已记录"
-      if (!b.dataset.orig) b.dataset.orig = btnText(b);
-      setBtnText(b, b.dataset.orig);
-    }
+
+if (toastBtn) {
+  toastBtn.addEventListener('click', function () {
+    if (toastUndo) { toastUndo(); }
+    hideToast();
   });
-  btn.classList.add(v === 'like' ? 'on-like' : (v === 'mid' ? 'on-mid' : (v === 'dislike' ? 'on-dislike' : 'on-ni')));
-  // 手机版 emoji 行保留、只改文字行；电脑版按钮文字里自带 emoji，整钮替换
-  var t = btn.querySelector('.t');
-  if (t) { t.textContent = '已记录'; }
-  else {
-    btn.textContent = v === 'like' ? '👍 已记录' : (v === 'mid' ? '😐 已记录'
-      : (v === 'dislike' ? '👎 已记录' : '🚫 已记录'));
+}
+
+/* ================= 🌙 睡眠 ================= */
+// 躺床上用手机打完分，顺手把这台电脑关掉，不用起身去按电源键。
+// 点一下 → 5 秒倒计时（提示条上的「取消」可撤回）→ POST /api/sleep；
+// 服务端还会再等 2 秒才真正睡眠，好让这条响应先写回浏览器（睡眠一发生连接就断了）。
+// 倒计时放在前端而不是服务端，"取消"就不产生任何请求、也不会留下排到一半的定时器。
+
+var sleepBtn = document.getElementById('sleepbtn');
+var sleepTimer = null;
+
+function cancelSleep() {
+  if (sleepTimer) { clearTimeout(sleepTimer); sleepTimer = null; }
+  if (sleepBtn) { sleepBtn.removeAttribute('aria-busy'); }
+}
+
+function doSleep() {
+  sleepTimer = null;
+  toast('正在让电脑进入睡眠…');
+  postJSON('/api/sleep', { delay: 2 })
+    .then(function () {
+      toast('电脑即将睡眠，唤醒请按电源键（打开的程序都还在）');
+    })
+    .catch(function (e) {
+      cancelSleep();
+      toast('睡眠失败：' + e.message);
+    });
+}
+
+function askSleep(sec) {
+  if (sleepTimer) { return; }            // 已在倒计时：连点不叠加
+  var left = sec;
+  (function tick() {
+    if (left <= 0) { doSleep(); return; }
+    toast('电脑将在 ' + left + ' 秒后进入睡眠 · 点「取消」可撤回', cancelSleep);
+    if (toastBtn) { toastBtn.textContent = '取消'; }
+    if (sleepBtn) { sleepBtn.setAttribute('aria-busy', 'true'); }
+    left -= 1;
+    sleepTimer = setTimeout(tick, 1000);
+  })();
+}
+
+if (sleepBtn) {
+  if (location.protocol === 'file:') {
+    sleepBtn.hidden = true;              // 直接双击 report.html：没有服务器可调
+  } else {
+    sleepBtn.addEventListener('click', function () { askSleep(5); });
   }
 }
-function sendLater(btn) {
-  var id = btn.dataset.id;
-  btn.disabled = true;
-  postJSON('/api/read_later', {novel_id: parseInt(id, 10)})
+
+/* ================= 面板切换 ================= */
+
+var selAll = document.getElementById('selall');
+
+document.querySelectorAll('.tab').forEach(function (t) {
+  t.addEventListener('click', function () { switchPanel(t.dataset.panel); });
+});
+
+function switchPanel(name) {
+  clearKb();                                  // 面板换了，键盘位置作废
+  document.querySelectorAll('.panel').forEach(function (p) {
+    p.classList.toggle('active', p.id === 'panel-' + name);
+  });
+  document.querySelectorAll('.tab').forEach(function (t) {
+    var on = t.dataset.panel === name;
+    t.classList.toggle('active', on);
+    t.setAttribute('aria-selected', String(on));
+  });
+  // 筛选条件是"当前面板"的，切面板后按同一个词重算
+  applyFilter(currentFilter());
+  syncSelAll();
+  updateSelCount();
+}
+
+/* ================= 选择与批量打分 ================= */
+
+if (selAll) {
+  selAll.addEventListener('change', function () {
+    visibleBoxes().forEach(function (c) { c.checked = selAll.checked; });
+    updateSelCount();
+  });
+}
+
+document.addEventListener('change', function (e) {
+  if (e.target.classList && e.target.classList.contains('selbox')) {
+    syncSelAll();
+    updateSelCount();
+  }
+});
+
+function syncSelAll() {
+  if (!selAll) return;
+  var boxes = visibleBoxes();
+  var checked = boxes.filter(function (b) { return b.checked; });
+  selAll.checked = boxes.length > 0 && boxes.length === checked.length;
+  selAll.indeterminate = checked.length > 0 && checked.length < boxes.length;
+}
+
+function updateSelCount() {
+  var n = visibleBoxes().filter(function (b) { return b.checked; }).length;
+  var el = document.getElementById('selcount');
+  if (el) el.textContent = '已选 ' + n + ' 部';
+  // 没选东西时按钮是禁用的：以前点了只弹一句"请先勾选"，等于没给反馈
+  document.querySelectorAll('[data-batch]').forEach(function (b) { b.disabled = n === 0; });
+}
+
+function getSelectedIds() {
+  return visibleBoxes().filter(function (b) { return b.checked; })
+    .map(function (b) { return parseInt(b.dataset.id, 10); });
+}
+
+function clearSelection() {
+  visibleBoxes().forEach(function (b) { b.checked = false; });
+  if (selAll) { selAll.checked = false; selAll.indeterminate = false; }
+  updateSelCount();
+}
+
+document.querySelectorAll('[data-batch]').forEach(function (b) {
+  b.addEventListener('click', function () { sendBatch(b.dataset.batch); });
+});
+
+function sendBatch(kind) {
+  var ids = getSelectedIds();
+  if (!ids.length) { return; }                 // 按钮本身是禁用的，这里只是兜底
+  var cards = visibleBoxes().filter(function (b) { return b.checked; })
+    .map(function (b) { return b.closest('.card'); });
+  document.querySelectorAll('[data-batch]').forEach(function (b) { b.disabled = true; });
+  postJSON('/api/feedback_batch', { ids: ids, verdict: kind })
     .then(function (d) {
-      btn.classList.add('on-bm');
-      var t = btn.querySelector('.t');
-      if (t) { t.textContent = '已标记'; } else { btn.textContent = '🔖 已标记'; }
+      cards.forEach(function (c) { markDone(c, kind, d.undo); });
+      clearSelection();
+      toast('已对 ' + d.updated + ' 部作品标记「' + kindLabel(kind) + '」', function () {
+        undoBatch(d.undo);
+      });
+    })
+    .catch(function (e) {
+      updateSelCount();
+      toast('批量操作失败：' + e.message);
+    });
+}
+
+/* ================= 单卡打分 / 折叠 / 撤销 ================= */
+
+// 四档互斥：卡片折叠成一行并显示"已标记 X"，6 秒内可撤销。
+// 严重度只升不降（👎 不会被 🚫 降级），所以误点一次就永久污染训练集——
+// 撤销不是可选项。
+function sendFb(btn) {
+  var card = btn.closest('.card');
+  if (!card || card.dataset.busy) { return; }
+  var id = parseInt(card.dataset.id, 10);
+  var v = btn.dataset.v;
+  card.dataset.busy = '1';
+  postJSON('/api/feedback', { novel_id: id, verdict: v })
+    .then(function (d) {
+      delete card.dataset.busy;
+      markDone(card, v, d.undo);
+      toast('已记录「' + kindLabel(v) + '」· 下次 train.py 生效', function () {
+        undoCard(card);
+      });
+    })
+    .catch(function (e) {
+      delete card.dataset.busy;
+      toast('保存失败：' + e.message);
+    });
+}
+
+function markDone(card, v, token) {
+  card.dataset.done = v;
+  card.dataset.undoToken = token || '';
+  card.classList.add('done');
+  card.querySelectorAll('[data-v]').forEach(function (b) {
+    b.setAttribute('aria-pressed', String(b.dataset.v === v));
+  });
+  var msg = card.querySelector('[data-done-msg]');
+  if (msg) { msg.textContent = '✓ 已标记「' + kindLabel(v) + '」'; }
+  updateProgress();
+}
+
+function restoreCard(card) {
+  card.classList.remove('done');
+  delete card.dataset.done;
+  delete card.dataset.undoToken;
+  card.querySelectorAll('[data-v]').forEach(function (b) {
+    b.setAttribute('aria-pressed', 'false');
+  });
+  updateProgress();
+}
+
+function undoCard(card) {
+  var token = card.dataset.undoToken;
+  if (!token) { restoreCard(card); return; }
+  postJSON('/api/undo', { token: token })
+    .then(function () { restoreCard(card); toast('已撤销'); })
+    .catch(function (e) { toast('撤销失败：' + e.message); });
+}
+
+function undoBatch(token) {
+  if (!token) { return; }
+  postJSON('/api/undo', { token: token })
+    .then(function () {
+      document.querySelectorAll('.card').forEach(function (c) {
+        if (c.dataset.undoToken === token) { restoreCard(c); }
+      });
+      toast('已撤销');
+    })
+    .catch(function (e) { toast('撤销失败：' + e.message); });
+}
+
+/* ================= 🔖 稍后再看 ================= */
+
+function sendLater(btn) {
+  var card = btn.closest('.card');
+  var id = parseInt(btn.dataset.id || (card && card.dataset.id), 10);
+  if (!id) { return; }
+  btn.disabled = true;
+  postJSON('/api/read_later', { novel_id: id })
+    .then(function () {
+      btn.disabled = false;
+      btn.setAttribute('aria-pressed', 'true');
+      toast('已加入 pixiv「标记」（读完喜欢请收藏或点 👍）');
     })
     .catch(function (e) {
       btn.disabled = false;
-      alert('稍后再看失败：' + e.message);
+      toast('稍后再看失败：' + e.message);
     });
 }
-// 标签管理弹窗：展示作品全部标签，多选后屏蔽/取消屏蔽。
+
+/* ================= 标签展开 ================= */
+
+function toggleTags(card, btn) {
+  var rest = card.querySelector('.tags-rest');
+  if (!rest) { return; }
+  var open = rest.hidden;                     // 当前隐藏 → 这次要展开
+  rest.hidden = !open;
+  btn.textContent = open ? '收起' : ('+' + rest.children.length);
+  btn.setAttribute('aria-expanded', String(open));
+}
+
+/* ================= 事件委托 ================= */
+
+document.addEventListener('click', function (e) {
+  var card = e.target.closest('.card');
+  if (!card) {
+    // 点到卡片外面就清掉键盘焦点环，避免"两张卡都像被选中"
+    clearKb();
+    return;
+  }
+
+  var more = e.target.closest('[data-more]');
+  if (more) { toggleTags(card, more); return; }
+
+  var undo = e.target.closest('[data-undo]');
+  if (undo) { undoCard(card); return; }
+
+  var v = e.target.closest('[data-v]');
+  if (v) { sendFb(v); return; }
+
+  var later = e.target.closest('[data-later]');
+  if (later) { sendLater(later); }
+});
+
+/* ================= 筛选 ================= */
+
+var filterInput = document.getElementById('filter');
+
+function currentFilter() {
+  return filterInput ? filterInput.value.trim().toLowerCase() : '';
+}
+
+function applyFilter(q) {
+  var panel = activePanel();
+  var cards = panel.querySelectorAll('.card');
+  if (!cards.length) { return; }
+  var shown = 0;
+  Array.prototype.forEach.call(cards, function (c) {
+    var hit = !q || (c.textContent || '').toLowerCase().indexOf(q) >= 0;
+    c.hidden = !hit;
+    if (hit) { shown++; }
+  });
+  // 一条都没匹配上时给一句提示——否则整屏空白，看着像页面坏了
+  var empty = panel.querySelector('.filter-empty');
+  if (empty) { empty.hidden = shown > 0; }
+  updateProgress();
+  updateSelCount();
+}
+
+// 右上角那一格两种信息按需切换：有筛选时是"匹配几部"，没筛选时是"这批处理到哪了"。
+// 后者是队列式界面的关键反馈——折叠的卡片会让页面变短，但你还想知道剩多少。
+function updateProgress() {
+  var el = document.getElementById('fcount');
+  if (!el) { return; }
+  var panel = activePanel();
+  var cards = panel.querySelectorAll('.card');
+  if (!cards.length) { el.textContent = ''; return; }
+  if (currentFilter()) {
+    var shown = 0;
+    Array.prototype.forEach.call(cards, function (c) { if (!c.hidden) { shown++; } });
+    el.textContent = '匹配 ' + shown + ' / ' + cards.length;
+    return;
+  }
+  el.textContent = '已处理 ' + panel.querySelectorAll('.card.done').length
+    + ' / ' + cards.length;
+}
+
+if (filterInput) {
+  filterInput.addEventListener('input', function () { applyFilter(currentFilter()); });
+}
+
+/* ================= 键盘 ================= */
+// 一批 50 部，鼠标要点 50 次 × 5 个目标；J/K 移动 + 1-4 打分能把处理速度提上去。
+
+var kbIndex = -1;
+
+function clearKb() {
+  if (kbIndex < 0) { return; }
+  document.querySelectorAll('.card.kb').forEach(function (c) { c.classList.remove('kb'); });
+  kbIndex = -1;
+}
+
+function moveKb(delta) {
+  var cards = visibleCards();
+  if (!cards.length) { return; }
+  kbIndex = Math.max(0, Math.min(cards.length - 1, kbIndex + delta));
+  cards.forEach(function (c, i) { c.classList.toggle('kb', i === kbIndex); });
+  cards[kbIndex].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+function kbCard() {
+  var cards = visibleCards();
+  return kbIndex >= 0 && kbIndex < cards.length ? cards[kbIndex] : null;
+}
+
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') { closeTagModal(); return; }
+  if (e.metaKey || e.ctrlKey || e.altKey) { return; }
+  // e.target 可能是 document（脚本合成的键盘事件），没有 matches()
+  var tgt = e.target;
+  if (tgt && tgt.matches && tgt.matches('input, textarea, select')) { return; }
+  var modal = document.getElementById('tagmodal');
+  if (modal && !modal.hidden) { return; }
+
+  var k = e.key.toLowerCase();
+  if (k === 'j' || k === 'k') {
+    e.preventDefault();
+    moveKb(k === 'j' ? 1 : -1);
+    return;
+  }
+  var card = kbCard();
+  if (!card) { return; }
+  var map = { '1': 'like', '2': 'mid', '3': 'dislike', '4': 'not_interested' };
+  if (map[k]) {
+    e.preventDefault();
+    var btn = card.querySelector('[data-v="' + map[k] + '"]');
+    if (btn) {
+      sendFb(btn);
+      // 打完分自动跳到下一部：连续处理时不用再按 J
+      setTimeout(function () { moveKb(1); }, 120);
+    }
+  } else if (k === 'b') {
+    e.preventDefault();
+    var later = card.querySelector('[data-later]');
+    if (later) { sendLater(later); }
+  } else if (k === 'enter') {
+    // 键盘走到某一部后，回车就是"打开去读"（与鼠标点标题一致：上报点击 + 唤起 App）
+    e.preventDefault();
+    var title = card.querySelector('.title');
+    if (title) { title.click(); }
+  } else if (k === 'x') {
+    e.preventDefault();
+    var box = card.querySelector('.selbox');
+    if (box) { box.checked = !box.checked; syncSelAll(); updateSelCount(); }
+  }
+});
+
+/* ================= 点开作品：上报 + 唤起 App ================= */
+
+function reportRead(a) {
+  // 点开作品链接 = "去 pixiv 读了"，比插件曝光更强的信号（老化后转已读未收藏）。
+  // 用 sendBeacon 异步上报，不阻塞跳转；静态文件打开时静默失败。
+  try {
+    var id = parseInt(a.dataset.id, 10);
+    if (!id) { return; }
+    var payload = JSON.stringify({ novel_id: id });
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon('/api/click',
+        new Blob([payload], { type: 'application/json' }));
+    } else {
+      fetch('/api/click', { method: 'POST', keepalive: true,
+        headers: { 'Content-Type': 'application/json' }, body: payload });
+    }
+  } catch (e) {}
+}
+
+function isAndroid() {
+  return /Android/i.test(navigator.userAgent || '');
+}
+
+function isIOS() {
+  return /iPad|iPhone|iPod/.test(navigator.userAgent || '')
+    || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+}
+
+function appFallback(web, ms) {
+  // 唤起 App 的兜底：ms 毫秒后页面仍在前台（document.hidden 为 false）
+  // 说明没跳出去，直接回落网页版；跳走了（visibilitychange）就取消定时器
+  var t = setTimeout(function () {
+    if (!document.hidden) { location.href = web; }
+  }, ms);
+  document.addEventListener('visibilitychange', function () {
+    clearTimeout(t);
+  }, { once: true });
+}
+
+function openRead(a) {
+  // 点击上报（sendBeacon 不阻塞跳转）先发出去，再决定往哪跳
+  reportRead(a);
+  var web = a.dataset.web || a.href;
+
+  // 手机版：优先唤起 Pixiv App（pixiv://novels/<id>），唤起失败回落网页版。
+  // 桌面版不设 __MOBILE__，走下面的新窗口逻辑，行为不变。
+  if (window.__MOBILE__ && window.__OPEN_APP__) {
+    // 系列作品展示的是"系列第一章"，打开 id 与点击上报 id 不同：
+    // data-open-id = 真正要打开的那一章，data-id = 模型推荐的那一章（点击上报用）
+    var id = parseInt(a.dataset.openId || a.dataset.id, 10);
+    if (id) {
+      if (isAndroid()) {
+        // Android：intent:// 由系统分发，App 未安装/无法处理时 Chrome 自动用
+        // S.browser_fallback_url 回落。包名 jp.pxv.android 是 Pixiv 官方包名。
+        // 另加一层定时兜底，覆盖不支持 intent:// 的浏览器（如 Firefox）
+        appFallback(web, 1800);
+        location.href = 'intent://novels/' + id + '#Intent;scheme=pixiv;'
+          + 'package=jp.pxv.android;S.browser_fallback_url='
+          + encodeURIComponent(web) + ';end';
+        return false;
+      }
+      if (isIOS()) {
+        // iOS 没有 intent:// 兜底：直接换 scheme，1.2 秒后仍未跳走就回落网页版
+        appFallback(web, 1200);
+        location.href = 'pixiv://novels/' + id;
+        return false;
+      }
+    }
+  }
+
+  // 作品链接在新窗口打开；打开成功则阻止默认导航（避免又开一个新标签）
+  var w = null;
+  try { w = window.open(web, '_blank', 'noopener'); } catch (e) {}
+  return w ? false : true;   // 被弹窗拦截时回退到 <a target="_blank"> 的默认行为
+}
+
+/* ================= 标签屏蔽弹窗 ================= */
 // 已屏蔽名单由 server.py 注入 window.BLOCKED_TAGS（file:// 打开时为空）。
+
 var blockedTags = (window.BLOCKED_TAGS || []).slice();
 var tagModalSel = {};  // 标签 → 'add'（待屏蔽）/ 'remove'（待取消屏蔽）
+var lastFocus = null;
+
 function isTagBlocked(t) { return blockedTags.indexOf(t) >= 0; }
+
 function openTagModal(btn) {
   var card = btn.closest('.card');
   if (!card) return;
-  var link = card.querySelector('.title a');
+  lastFocus = btn;
+  var link = card.querySelector('.title');
   document.getElementById('tagmodal-title').textContent = link ? link.textContent : '标签';
   var box = document.getElementById('tagmodal-tags');
   box.innerHTML = '';
@@ -184,14 +575,26 @@ function openTagModal(btn) {
     box.appendChild(b);
   });
   document.getElementById('tagmodal').hidden = false;
+  // 焦点移进弹窗：键盘用户不会还停在背后的卡片上
+  var first = box.querySelector('.mtag');
+  if (first) { first.focus(); }
 }
+
 function toggleTagSel(b) {
   var t = b.dataset.tag;
   if (tagModalSel[t]) { delete tagModalSel[t]; b.classList.remove('sel'); return; }
   tagModalSel[t] = isTagBlocked(t) ? 'remove' : 'add';
   b.classList.add('sel');
 }
-function closeTagModal() { document.getElementById('tagmodal').hidden = true; }
+
+function closeTagModal() {
+  var m = document.getElementById('tagmodal');
+  if (!m || m.hidden) return;
+  m.hidden = true;
+  if (lastFocus && lastFocus.focus) { lastFocus.focus(); }   // 焦点回到触发按钮
+  lastFocus = null;
+}
+
 function applyTagBlock() {
   var add = [], remove = [];
   Object.keys(tagModalSel).forEach(function (t) {
@@ -211,12 +614,18 @@ function applyTagBlock() {
       if (add.length) msg.push('新增 ' + add.length);
       if (remove.length) msg.push('取消 ' + remove.length);
       closeTagModal();   // 应用成功后直接关窗，不必再手动点 ✕
-      alert('屏蔽标签已更新（' + msg.join('，') + '）。下次 recommend.py 生效。');
+      toast('屏蔽标签已更新（' + msg.join('，') + '）。下次 recommend.py 生效。');
     })
-    .catch(function (e) { alert('更新屏蔽标签失败：' + e.message); });
+    .catch(function (e) { toast('更新屏蔽标签失败：' + e.message); });
 }
+
 // 点击遮罩空白处关闭弹窗
 (function () {
   var m = document.getElementById('tagmodal');
   if (m) m.addEventListener('click', function (e) { if (e.target === m) closeTagModal(); });
 })();
+
+/* ================= 初始化 ================= */
+syncSelAll();
+updateSelCount();
+updateProgress();
