@@ -20,11 +20,11 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 | `core/settings.py` | 配置默认值 + 路径 | 新配置键必须加进 `DEFAULTS`（用户 yaml 缺键时靠它补齐） |
 | `core/db.py` | SQLite + **全部标签语义** | upsert/反馈/权重/老化的粘性规则都在这，改动要过测试 |
 | `core/features.py` | 特征管道、拼串标签拆分（/ 与 #）、两塔 scorer | 评分特征已**移除发布距今**（防时间混淆），不要加回来 |
-| `core/langfilter.py` | 抓取准入过滤：中文语言（平假名占比判定）+ 最低字数（collect.min_text_length） | 只用于抓取通道，**收藏永不过滤**；标题/简介判不准时不看标签（会误杀中文作品）；字数未知（缺失/0）不误杀 |
+| `core/langfilter.py` | 抓取准入过滤：中文语言（平假名占比判定）+ 单篇最低字数（collect.min_text_length，默认 1000） | 只用于抓取通道，**收藏永不过滤**；**系列作品豁免字数过滤**（`features.is_series_novel`，series 带 id/title 即算系列）；标题/简介判不准时不看标签（会误杀中文作品）；字数未知（缺失/0）不误杀 |
 | `core/blocklist.py` | 报告页「🏷」点选的补充屏蔽标签（data/blocked_tags.yaml） | 与 config.blocked_tags 在 `recommend.resolve_blocked_tags` 合并 |
 | `core/pixiv_client.py` | App API 封装、限速、分页迭代器 | 三个通道的翻页方式不同（next_url/游标/停滞兜底） |
 | `core/web_client.py` | 网页 ajax（PHPSESSID 阅读历史） | 解析尽量宽容，历史格式未公开 |
-| `collect_data.py` | 正样本 + 3 个候选通道（推荐/关注/新作，首次入库一律 NULL）+ 2 个直接负样本通道 + 老化转正 | 各通道顺序、`break` 提前结束逻辑有依赖 |
+| `collect_data.py` | 正样本 + 6 个候选通道（推荐/关注/同作者/同好收藏/系列续章/新作，首次入库一律 NULL）+ 2 个直接负样本通道 + 老化转正 | 各通道顺序、`break` 提前结束逻辑有依赖；同好/系列续章必须进 `db._AGING_NEEDS_CLICKED`（候选偏旧，按发布日期计会在入库那刻就过窗判负） |
 | `train.py` | 训练、时间切分评估、口味画像、模型保存 | 评估的"去泄漏"（top_authors 只取训练段）不能破坏 |
 | `recommend.py` | 打分、屏蔽/加权、MMR 重排、渲染报告 | 打分即"进报告"（scores 表管去重/展示），与 label 解耦 |
 | `subscribe.py` | 订阅标签增量抓取 | 作品 label=NULL/source=subscription，永不参与训练 |
@@ -98,6 +98,11 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 - 卡片「🏷 屏蔽标签」弹窗展示全部标签并 POST `/api/tag_block`（写 `data/blocked_tags.yaml`，
   经 `recommend.resolve_blocked_tags` 与 config 合并）；已屏蔽名单由 server.py 注入
   `window.BLOCKED_TAGS`（`</head>` 前插 script）；弹窗逻辑在 `report.script.j2`，两版模板共用；
+- 标题右侧「🌙 睡眠」按钮走 `POST /api/sleep`（`core/sleep.py`：ctypes 调
+  `powrprof.SetSuspendState(False,…)`，调用前先给令牌加 `SE_SHUTDOWN_NAME`）。
+  `SetSuspendState` 会阻塞到机器被唤醒，所以 server.py 把它丢进后台线程，并把 `delay`
+  夹到 0–60 秒（给响应留出写回时间）。**测试里必须把 `srv._sleep_after` 换成桩**，
+  否则 `python tests_smoke.py` 会把开发机睡过去；
 - CORS 只放行 `https://www.pixiv.net`（插件上报用），不要放宽为 `*`。
 
 ## 测试（改完必须跑）

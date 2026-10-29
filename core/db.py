@@ -2,8 +2,8 @@
 
 标签语义（PU 式：未收藏 ≠ 不喜欢）：
   1    = 正样本（收藏 / 报告里点 👍，可靠；一旦置 1 永久保留）
-  0    = 负样本（关注流首次抓取后过窗未收藏 / 已读未收藏；推荐流与新作必须
-         点击后过窗；标题跳过属弱负样本低权重）
+  0    = 负样本（关注流首次抓取后过窗未收藏 / 已读未收藏 / 关注作者回溯到的旧作；
+         推荐流与新作必须点击后过窗；标题跳过属弱负样本低权重）
   -1   = 报告里点 👎（显式强负样本，训练权重最高）
   NULL = 已曝光但未标注（老化窗口内的 feed 新作 / 只有曝光记录的作品）
 """
@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS novels (
     total_view      INTEGER DEFAULT 0,
     is_series       INTEGER DEFAULT 0,
     series_title    TEXT,
+    series_id       INTEGER,
     create_date     TEXT,
     r18             INTEGER DEFAULT 0,
     label           INTEGER,
@@ -54,6 +55,23 @@ CREATE TABLE IF NOT EXISTS impressions (
 CREATE TABLE IF NOT EXISTS tag_crawls (
     tag        TEXT PRIMARY KEY,
     last_crawl TEXT
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+CREATE TABLE IF NOT EXISTS series_first (
+    series_id      INTEGER PRIMARY KEY,
+    first_novel_id INTEGER,
+    first_title    TEXT,
+    chapter_count  INTEGER,
+    updated_at     TEXT
+);
+CREATE TABLE IF NOT EXISTS peer_picks (
+    peer_id    INTEGER,
+    novel_id   INTEGER,
+    first_seen TEXT,
+    PRIMARY KEY (peer_id, novel_id)
 );
 CREATE INDEX IF NOT EXISTS idx_novels_label ON novels(label);
 """
@@ -97,6 +115,10 @@ def connect(db_path=None):
         _restore_unclicked_new_negatives(conn)
         conn.execute("PRAGMA user_version = 7")
         conn.commit()
+    if version < 8:
+        _ensure_series_id_column(conn)
+        conn.execute("PRAGMA user_version = 8")
+        conn.commit()
     return conn
 
 
@@ -125,6 +147,17 @@ def _ensure_impression_time_columns(conn):
         conn.execute("ALTER TABLE impressions ADD COLUMN clicked_at TEXT")
     if "shown_at" not in cols:
         conn.execute("ALTER TABLE impressions ADD COLUMN shown_at TEXT")
+
+
+def _ensure_series_id_column(conn):
+    """迁移 v8：为老库补 novels.series_id（系列第一章跳转用）。幂等。
+
+    只加列不回溯：老行留 NULL，展示时先按 series_title 找同系列已解析的兄弟行，
+    找不到才花一次接口调用（novel_detail）解析并写回，逐步补齐。
+    """
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(novels)")}
+    if "series_id" not in cols:
+        conn.execute("ALTER TABLE novels ADD COLUMN series_id INTEGER")
 
 
 def _restore_unclicked_recommended_negatives(conn):
@@ -208,7 +241,15 @@ def parse_novel(n):
     raw_tags = [t.get("name", "").strip() for t in (n.get("tags") or []) if t.get("name")]
     tags = _expand_tags(raw_tags)
     series = n.get("series") or {}
-    is_series = 1 if any(series.get(k) for k in ("id", "series_id", "work_id", "title")) else 0
+    is_series = 1 if features.is_series_novel(n) else 0
+    series_id = None
+    for k in ("id", "series_id", "work_id"):
+        try:
+            if series.get(k):
+                series_id = int(series[k])
+                break
+        except (TypeError, ValueError):
+            continue
     return {
         "novel_id": int(n["id"]),
         "title": n.get("title") or "",
@@ -221,6 +262,7 @@ def parse_novel(n):
         "total_view": int(n.get("total_view") or 0),
         "is_series": is_series,
         "series_title": series.get("title") or "",
+        "series_id": series_id,
         "create_date": n.get("create_date") or "",
         "r18": 1 if any(features.is_r18_tag(t) for t in tags) else 0,
     }
@@ -240,7 +282,7 @@ def upsert_novel(conn, n_api_obj, label, label_source, run_id=None):
       否则"还没来得及看"会经由其它通道重新混进来。强信号
       （read_unbookmarked，用户真的打开过）可以越过窗口。
 
-    返回 {"inserted": bool, "label": 最终label}。
+    返回 {"inserted": bool, "label": 最终label, "prev": 原label（新行为 None）}。
     """
     row = parse_novel(n_api_obj)
     nid = row["novel_id"]
@@ -256,7 +298,7 @@ def upsert_novel(conn, n_api_obj, label, label_source, run_id=None):
         cols = ",".join(row)
         marks = ",".join("?" * len(row))
         conn.execute(f"INSERT INTO novels({cols}) VALUES({marks})", tuple(row.values()))
-        return {"inserted": True, "label": label}
+        return {"inserted": True, "label": label, "prev": None}
 
     new_label = old["label"]
     if label == 1 or old["label"] == 1:
@@ -274,14 +316,16 @@ def upsert_novel(conn, n_api_obj, label, label_source, run_id=None):
     conn.execute(
         """UPDATE novels SET title=?, user_id=?, user_name=?, tags=?, caption=?,
            text_length=?, total_bookmarks=?, total_view=?, is_series=?, series_title=?,
-           create_date=?, r18=?, label=?, label_source=? WHERE novel_id=?""",
+           series_id=COALESCE(?, series_id), create_date=?, r18=?, label=?, label_source=?
+           WHERE novel_id=?""",
         (
             row["title"], row["user_id"], row["user_name"], row["tags"], row["caption"],
             row["text_length"], row["total_bookmarks"], row["total_view"], row["is_series"],
-            row["series_title"], row["create_date"], row["r18"], new_label, new_source, nid,
+            row["series_title"], row["series_id"], row["create_date"], row["r18"],
+            new_label, new_source, nid,
         ),
     )
-    return {"inserted": False, "label": new_label}
+    return {"inserted": False, "label": new_label, "prev": old["label"]}
 
 
 def load_labeled(conn, exclude_blocked=True, blocked_tags=None):
@@ -357,7 +401,15 @@ def cached_candidate_ids(conn, ids):
 # 关注从本地首次抓取起算老化。三者都不能按首次抓到时的 create_date 直接标负。
 
 # 能越过老化窗口的强负向信号（用户真实接触过该作品）：
-STRONG_NEGATIVE_SOURCES = {"read_unbookmarked", "explicit_dislike"}
+#   read_unbookmarked        —— 网页阅读历史里真的打开过
+#   explicit_dislike         —— 报告里点了 👎
+#   follow_backfill_unbookmarked —— 关注作者回溯：只收"发布日期早已远超老化窗口"的旧作，
+#       作者又是你主动关注、会定期查看的对象，因此不必再等 first_seen 窗口；
+#       同时它是唯一需要覆盖已有 follow_recent(NULL) 行的通道（那些行往往就是
+#       回溯抓到的同一批作品，若被窗口保护挡住，回溯就白跑了）
+STRONG_NEGATIVE_SOURCES = {
+    "read_unbookmarked", "explicit_dislike", "follow_backfill_unbookmarked",
+}
 
 
 def _aged(since, aging_days):
@@ -384,7 +436,11 @@ def classify_feed_item(n, aging_days, channel):
 # 这些来源的"未收藏"只在**点开链接去读过**（或打过分）之后才算数：
 # 推荐流每次抓几百部、报告只展示 top_n 部，若"抓取/展示即曝光"，你根本没看的
 # 作品会被静默判成"看过但没收藏"——标签是假的，你也永远没机会处理。
-_AGING_NEEDS_CLICKED = frozenset({"recommended_recent", "new_recent"})
+# 同作者通道（author_recent）同理：主动捞回来的候选不等于你看过
+# 同好收藏（peer_recent）/系列续章（series_recent）同理：都是"主动捞回来的候选"，
+# 尤其同好收藏偏旧（发布距今中位 866 天），若按发布日期计会在入库那刻就过窗判负
+_AGING_NEEDS_CLICKED = frozenset({"recommended_recent", "new_recent", "author_recent",
+                                  "peer_recent", "series_recent"})
 
 
 def age_unlabeled(conn, rules):
@@ -529,6 +585,36 @@ def record_feedback(conn, novel_id, verdict):
                  (label, source, nid))
     conn.commit()
     return {"updated": True, "label": label}
+
+
+def feedback_snapshot(conn, novel_ids):
+    """打分**之前**记下 (novel_id, label, label_source)，供撤销原样写回。
+
+    撤销不能靠"反向再打一档"：严重度只升不降，👎 之后没有任何档位能把它降回
+    未标注；而 👍 一旦写入就是正样本，也无法用弱信号削弱。所以只能快照恢复。
+    """
+    ids = _valid_ids(novel_ids)
+    out = []
+    for nid in ids:
+        row = conn.execute(
+            "SELECT label, label_source FROM novels WHERE novel_id=?", (nid,)
+        ).fetchone()
+        # 行不存在（理论上不会，打分前一定 upsert 过）：恢复时按 NULL 处理
+        out.append((nid,
+                    row["label"] if row else None,
+                    row["label_source"] if row else None))
+    return out
+
+
+def restore_labels(conn, snapshots):
+    """把 feedback_snapshot() 的结果原样写回（撤销一次打分）。返回恢复的行数。"""
+    n = 0
+    for nid, label, source in snapshots or []:
+        conn.execute("UPDATE novels SET label=?, label_source=? WHERE novel_id=?",
+                     (label, source, int(nid)))
+        n += 1
+    conn.commit()
+    return n
 
 
 def record_feedback_batch(conn, novel_ids, verdict):
@@ -678,6 +764,75 @@ def set_tag_last_crawl(conn, tag, ts):
     conn.commit()
 
 
+def get_meta(conn, key):
+    """读取采集层的全局状态（如"关注作者回溯已完成"标记）；不存在返回 None。"""
+    r = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return r["value"] if r else None
+
+
+def set_meta(conn, key, value):
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, str(value)),
+    )
+    conn.commit()
+
+
+def get_series_first(conn, series_id):
+    """系列第一章缓存（series_first 表）；未解析过返回 None。
+
+    系列信息是静态的（第一章不会变），所以解析一次就长期复用，避免每次出报告
+    都为同一系列重复调 novel_series 接口。
+    """
+    try:
+        sid = int(series_id)
+    except (TypeError, ValueError):
+        return None
+    r = conn.execute(
+        "SELECT first_novel_id, first_title, chapter_count FROM series_first "
+        "WHERE series_id=?", (sid,)
+    ).fetchone()
+    return dict(r) if r else None
+
+
+def save_series_first(conn, series_id, first_novel_id, first_title="", chapter_count=None):
+    try:
+        sid = int(series_id)
+        fid = int(first_novel_id)
+    except (TypeError, ValueError):
+        return
+    conn.execute(
+        "INSERT INTO series_first(series_id, first_novel_id, first_title, chapter_count, "
+        "updated_at) VALUES(?,?,?,?,?) "
+        "ON CONFLICT(series_id) DO UPDATE SET first_novel_id=excluded.first_novel_id, "
+        "first_title=excluded.first_title, chapter_count=excluded.chapter_count, "
+        "updated_at=excluded.updated_at",
+        (sid, fid, first_title or "", int(chapter_count or 0), now_iso()),
+    )
+    conn.commit()
+
+
+def set_novel_series_id(conn, novel_id, series_id):
+    """把解析出的系列 id 写回作品行（老库 series_id 为 NULL 的行逐步补齐）。"""
+    try:
+        conn.execute("UPDATE novels SET series_id=? WHERE novel_id=? AND series_id IS NULL",
+                     (int(series_id), int(novel_id)))
+    except (TypeError, ValueError):
+        return
+
+
+def series_id_by_title(conn, series_title):
+    """按系列标题找同系列已解析过的 series_id（同一系列常有多个章节在库里）。"""
+    if not series_title:
+        return None
+    r = conn.execute(
+        "SELECT series_id FROM novels WHERE series_title=? AND series_id IS NOT NULL "
+        "LIMIT 1", (series_title,)
+    ).fetchone()
+    return int(r["series_id"]) if r else None
+
+
 def series_like_counts(conn):
     """同系列已收藏部数（"同系列加分"特征的数据源）。"""
     rows = conn.execute(
@@ -694,6 +849,152 @@ def author_like_counts(conn):
         "WHERE label=1 AND user_id IS NOT NULL GROUP BY user_id"
     ).fetchall()
     return {str(r["user_id"]): r["c"] for r in rows}
+
+
+def top_bookmarked_authors(conn, limit=20, min_works=2):
+    """收藏过最多作品的作者（同作者候选通道的取数口径）。
+
+    排除作品数过少的作者（min_works）：收藏 1 部就进候选池，翻页成本全花在
+    偶然作者上不划算。返回 [(user_id, user_name, 收藏部数)]，按收藏部数降序。
+    """
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        return []
+    if limit <= 0:
+        return []
+    rows = conn.execute(
+        """SELECT user_id, MAX(user_name) nm, COUNT(*) c FROM novels
+           WHERE label=1 AND user_id IS NOT NULL
+           GROUP BY user_id HAVING COUNT(*) >= ?
+           ORDER BY c DESC, user_id ASC LIMIT ?""",
+        (int(min_works), limit),
+    ).fetchall()
+    return [(int(r["user_id"]), r["nm"] or str(r["user_id"]), int(r["c"])) for r in rows]
+
+
+def pending_count_of_author(conn, user_id):
+    """某位作者在候选池里还有多少部"未处理"作品（label IS NULL）。
+
+    同作者通道的每人配额用：报告里同作者最多展示 max_per_author 部，池子里堆
+    几十章同一位作者的作品只会把别人挤出去。
+    """
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return 0
+    r = conn.execute("SELECT COUNT(*) c FROM novels WHERE user_id=? AND label IS NULL",
+                     (uid,)).fetchone()
+    return int(r["c"] or 0)
+
+
+def series_with_bookmarks(conn, limit=30, min_pos=1):
+    """收藏过至少 min_pos 章的系列（系列续章通道的取数口径）。
+
+    只挑「你确实追过」的系列：收藏 1 章就说明这个系列对你口，
+    该系列里你还没收藏的章节是相关性最高的候选（同作者 + 同世界观 + 同一故事线）。
+
+    返回 [(series_id, series_title, 收藏章数, 库内章数, 最后收藏章节发布日期)]，
+    按收藏章数降序。最后一项用于跳过「没有更新」的系列（省接口调用）。
+    """
+    try:
+        limit, min_pos = int(limit), int(min_pos)
+    except (TypeError, ValueError):
+        return []
+    if limit <= 0:
+        return []
+    rows = conn.execute(
+        """SELECT series_id, MAX(series_title) st,
+                  SUM(CASE WHEN label=1 THEN 1 ELSE 0 END) pos,
+                  COUNT(*) n,
+                  MAX(CASE WHEN label=1 THEN create_date END) last_pos_date
+           FROM novels WHERE series_id IS NOT NULL
+           GROUP BY series_id HAVING pos >= ?
+           ORDER BY pos DESC, series_id ASC LIMIT ?""",
+        (max(1, min_pos), limit),
+    ).fetchall()
+    return [(int(r["series_id"]), r["st"] or "", int(r["pos"]), int(r["n"]),
+             r["last_pos_date"] or "") for r in rows]
+
+
+def pending_count_of_series(conn, series_id):
+    """某个系列在候选池里还有多少部"未处理"章节（label IS NULL）。"""
+    try:
+        sid = int(series_id)
+    except (TypeError, ValueError):
+        return 0
+    r = conn.execute("SELECT COUNT(*) c FROM novels WHERE series_id=? AND label IS NULL",
+                     (sid,)).fetchone()
+    return int(r["c"] or 0)
+
+
+def record_peer_pick(conn, peer_id, novel_id):
+    """记录「这部候选是哪位同好带来的」（同好收藏通道的每人配额用）。
+
+    novels 表本身不记来源用户（同好不是作品作者），配额统计需要一个旁路表。
+    重复插入用 INSERT OR IGNORE 忽略（同一部作品可能被多位同好收藏，
+    但只记首次贡献者，配额是"别让一个人占满池子"，不需要精确去重到人）。
+    """
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO peer_picks(peer_id, novel_id, first_seen) VALUES(?,?,?)",
+            (int(peer_id), int(novel_id), now_iso()))
+    except (TypeError, ValueError, sqlite3.Error):
+        pass
+
+
+def pending_count_of_peer(conn, peer_id):
+    """某位同好带来的候选里还有多少部"未处理"（label IS NULL）。
+
+    同好收藏通道的每人配额：一位收藏上千部的同好一次能翻出上百部，
+    全塞进池子会把别的同好挤出去。
+    """
+    try:
+        pid = int(peer_id)
+    except (TypeError, ValueError):
+        return 0
+    r = conn.execute(
+        """SELECT COUNT(*) c FROM peer_picks p
+           JOIN novels n ON n.novel_id = p.novel_id
+           WHERE p.peer_id = ? AND n.label IS NULL""", (pid,)).fetchone()
+    return int(r["c"] or 0)
+
+
+def purge_short_unlabeled(conn, min_text_length, dry_run=False):
+    """删除"未标注 + 单篇 + 字数低于阈值"的历史残留候选。返回删除数量。
+
+    为什么需要它：字数过滤只在**入库那一刻**生效（langfilter.keep_novel），
+    报告与候选池从来不按字数复查。于是过滤规则上线前入库的短篇会永久留在
+    候选池里反复被推荐——本机实测 210 部（全部是 2026-09-26 及更早入库的），
+    旧阈值 1500 时用户仍能看到 600 字的单篇，根因就在这里。
+
+    只删 label IS NULL（还没被判定过的候选）：
+      - label=1（收藏/👍）是正样本，绝不能删；
+      - label=0/-1 是已经定案的负样本，是合法训练数据（"读过没收藏"的短篇
+        恰恰是有用的难负样本），保留；
+      - 系列作品不删（系列的一章可能很短，按新规则应当保留）。
+    删除的作品若日后被收藏，收藏通道会重新把它以正样本入库，不会永久丢失。
+    """
+    try:
+        min_len = int(min_text_length)
+    except (TypeError, ValueError):
+        return 0
+    if min_len <= 0:
+        return 0
+    ids = [int(r["novel_id"]) for r in conn.execute(
+        """SELECT novel_id FROM novels
+           WHERE label IS NULL AND text_length > 0 AND text_length < ?
+             AND is_series = 0""", (min_len,))]
+    if dry_run or not ids:
+        return len(ids)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        conn.execute(f"DELETE FROM scores WHERE novel_id IN ({marks})", chunk)
+        conn.execute(f"DELETE FROM impressions WHERE novel_id IN ({marks})", chunk)
+        conn.execute(f"DELETE FROM novels WHERE novel_id IN ({marks})", chunk)
+    conn.commit()
+    return len(ids)
 
 
 def counts(conn):

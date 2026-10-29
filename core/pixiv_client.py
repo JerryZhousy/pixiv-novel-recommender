@@ -1,7 +1,8 @@
 """Pixiv App API 客户端封装：登录、限速、书签/推荐流迭代器。
 
 抓取通道（推荐流/关注流/全站新作/搜索）默认只保留中文作品（collect.only_chinese）
-且不低于最低字数（collect.min_text_length），判定规则见 langfilter.py；
+且不低于最低字数（collect.min_text_length，**只过滤单篇**：系列作品不看字数——
+系列的一章常常只有几百字，按单章砍掉会断掉追更），判定规则见 langfilter.py；
 收藏通道（bookmarks）不过滤。
 """
 import random
@@ -24,6 +25,22 @@ def _min_id_cursor(batch):
     return {"max_novel_id": min(ids)}
 
 
+def _offset_cursor():
+    """offset 分页游标（user_following / user_novels 用）：累计已产出的条目数。
+
+    这两个接口正常会返回 next_url；万一某天不返回，用"已产出多少条"作为下一页
+    offset 兜底，避免整条通道在第一页就断掉。
+    """
+    total = 0
+
+    def cursor(batch):
+        nonlocal total
+        total += len(batch or [])
+        return {"offset": total} if batch else None
+
+    return cursor
+
+
 class PixivClient:
     def __init__(self, cfg, run_id=""):
         self.api = AppPixivAPI()
@@ -43,6 +60,9 @@ class PixivClient:
         # 最低字数（collect.min_text_length）：抓取通道丢弃低于阈值的短篇，
         # 收藏不过滤；与 only_chinese 相互独立，0 = 关闭
         self.min_text_length = int((cfg.get("collect") or {}).get("min_text_length") or 0)
+        # 系列作品的可选下限（collect.min_text_length_series，默认 0 = 系列完全不筛）
+        self.min_text_length_series = int(
+            (cfg.get("collect") or {}).get("min_text_length_series") or 0)
 
     def login(self):
         if not self.refresh_token:
@@ -82,7 +102,8 @@ class PixivClient:
             max_pages, fixed={"user_id": user_id, "restrict": restrict})
 
     def _iter_novel_pages(self, call, max_pages, fixed=None, cursor=None,
-                          lang_filter=False, channel="", min_length=0):
+                          lang_filter=False, channel="", min_length=0,
+                          min_length_series=0):
         """通用分页迭代：去重、限速，三种翻页方式按优先级兜底。
 
         1. 响应里的 next_url（多数接口）；
@@ -127,14 +148,16 @@ class PixivClient:
                     continue
                 seen.add(nid)
                 fresh += 1
-                if (lang_filter or min_length) and not keep_novel(
-                        n, only_chinese=lang_filter, min_text_length=min_length):
+                if (lang_filter or min_length or min_length_series) and not keep_novel(
+                        n, only_chinese=lang_filter, min_text_length=min_length,
+                        min_text_length_series=min_length_series):
                     if lang_filter and not is_chinese(n):
                         skipped_lang += 1
                     else:
                         skipped_len += 1
                     record_skipped(n, channel=channel, run_id=self.run_id,
-                                   only_chinese=lang_filter, min_text_length=min_length)
+                                   only_chinese=lang_filter, min_text_length=min_length,
+                                   min_text_length_series=min_length_series)
                     continue
                 yield n
             self._wait()
@@ -157,22 +180,250 @@ class PixivClient:
             print(f"[语言过滤] 本次跳过 {skipped_lang} 部非中文作品（collect.only_chinese），"
                   f"明细见 data/{SKIP_FILENAME}")
         if skipped_len:
-            print(f"[字数过滤] 本次跳过 {skipped_len} 部不足 {min_length} 字的作品"
-                  f"（collect.min_text_length），明细见 data/{SKIP_FILENAME}")
+            print(f"[字数过滤] 本次跳过 {skipped_len} 部不足 {min_length} 字的单篇作品"
+                  f"（collect.min_text_length；系列作品不受限），"
+                  f"明细见 data/{SKIP_FILENAME}")
 
     def recommended(self, max_pages=100):
         """迭代个性化推荐流小说（中文+字数过滤，已收藏的保留）。"""
         yield from self._iter_novel_pages(self.api.novel_recommended, max_pages,
                                           lang_filter=self.only_chinese,
                                           channel="recommended",
-                                          min_length=self.min_text_length)
+                                          min_length=self.min_text_length,
+            min_length_series=self.min_text_length_series)
 
     def following_novels(self, max_pages=20):
         """迭代关注作者的新小说（novel_follow）。"""
         yield from self._iter_novel_pages(self.api.novel_follow, max_pages,
                                           lang_filter=self.only_chinese,
                                           channel="follow",
-                                          min_length=self.min_text_length)
+                                          min_length=self.min_text_length,
+            min_length_series=self.min_text_length_series)
+
+    def following_users(self, max_users=0, max_pages=100):
+        """迭代自己关注的作者（user_following），公开关注 + 私密关注合并去重。
+
+        novel_follow 只回"关注作者的新作"，看不到作者的历史旧作；回溯负样本必须
+        先拿到关注列表，再逐个作者翻 user_novels。max_users=0 表示不限（仍受
+        max_pages 保护，防接口异常时无限翻页）。
+        """
+        yield from self._follow_pages(set(), 0, max_users, max_pages)
+
+    def _follow_pages(self, seen, got, max_users, max_pages):
+        """following_users 的翻页实现（公开/私密两个 restrict 串行、跨页去重）。
+
+        注意：接口偶尔会返回**空页但仍带 next_url**（瞬时抖动）。此时不能直接
+        结束——继续按 next_url 翻页，连续 2 页都空才认定真的到底，否则会像
+        初版那样在几百位作者处静默截断整条通道。
+        """
+        for restrict in ("public", "private"):
+            offset = None
+            stale = 0
+            for page in range(1, max_pages + 1):
+                kwargs = {"user_id": self.user_id, "restrict": restrict}
+                if offset:
+                    kwargs["offset"] = offset
+                res = None
+                try:
+                    res = self.api.user_following(**kwargs)
+                except Exception as e:
+                    # 与 _iter_novel_pages 一致：瞬时故障重试一次，仍失败则本通道结束
+                    self._wait()
+                    try:
+                        res = self.api.user_following(**kwargs)
+                    except Exception as e2:
+                        print(f"[警告] 拉取关注列表失败（{restrict} 第 {page} 页，本通道提前结束）："
+                              f"{e} / {e2}")
+                        res = None
+                if res is None:
+                    break
+                previews = getattr(res, "user_previews", None) or []
+                fresh = 0
+                for p in previews:
+                    u = (p or {}).get("user") or {}
+                    uid = u.get("id")
+                    if not uid or uid in seen:
+                        continue
+                    seen.add(uid)
+                    got += 1
+                    fresh += 1
+                    yield u
+                    if max_users and got >= max_users:
+                        return
+                self._wait()
+                if fresh == 0:
+                    stale += 1
+                    if previews:
+                        print(f"[提示] 关注列表 {restrict} 第 {page} 页全是已见过的作者"
+                              f"（{len(previews)} 条），继续翻页")
+                else:
+                    stale = 0
+                next_url = getattr(res, "next_url", None)
+                if next_url:
+                    try:
+                        qs = self.api.parse_qs(next_url) or {}
+                    except Exception:
+                        break
+                    offset = qs.get("offset")
+                    if not offset:
+                        print(f"[提示] 关注列表 {restrict} 第 {page} 页的 next_url 没有 offset，"
+                              "无法继续翻页")
+                        break
+                    if not previews:
+                        print(f"[提示] 关注列表 {restrict} 第 {page} 页返回空页但仍有 next_url，"
+                              "按游标继续（接口瞬时抖动）")
+                elif previews:
+                    offset = int(offset or 0) + len(previews)
+                else:
+                    break  # 空页且没有 next_url：确实到底了
+                if stale >= 2:
+                    print(f"[提示] 关注列表 {restrict} 连续 2 页没有新作者，停止翻页")
+                    break
+
+    def series_first(self, series_id):
+        """取系列的第一章（novel_series 接口），失败返回 None。
+
+        App API 的 /v2/novel/series 直接回 novel_series_first_novel 与
+        novel_series_detail.content_count，不必自己翻页找第一章。
+        返回 {"first_novel_id", "first_title", "chapter_count"}。
+        """
+        try:
+            res = self.api.novel_series(series_id)
+        except Exception as e:
+            self._wait()
+            try:
+                res = self.api.novel_series(series_id)
+            except Exception as e2:
+                print(f"[警告] 拉取系列 {series_id} 的第一章失败：{e} / {e2}")
+                return None
+        first = getattr(res, "novel_series_first_novel", None) or {}
+        detail = getattr(res, "novel_series_detail", None) or {}
+        try:
+            fid = int(first.get("id"))
+        except (TypeError, ValueError):
+            return None
+        try:
+            count = int(detail.get("content_count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        return {"first_novel_id": fid,
+                "first_title": first.get("title") or "",
+                "chapter_count": count}
+
+    def novel_series_id(self, novel_id):
+        """查某部作品所属的 series_id（novel_detail），失败或无系列返回 None。
+
+        老库的 novels.series_id 是后加的列，历史行为 NULL；出报告时按需补一次。
+        """
+        try:
+            res = self.api.novel_detail(novel_id)
+        except Exception:
+            return None
+        series = (getattr(res, "novel", None) or {}).get("series") or {}
+        try:
+            return int(series["id"]) if series.get("id") else None
+        except (TypeError, ValueError):
+            return None
+
+    def user_novels(self, user_id, max_pages=3, channel="follow_backfill"):
+        """迭代某个作者的全部小说（user_novels），最新在前。
+
+        novel_follow 只给"新作"，这里补上作者的历史旧作；语言/字数过滤与其它
+        抓取通道一致（收藏作品不受影响，由调用方按 is_bookmarked 判正样本）。
+        channel 只用于跳过明细的来源标注（回溯=follow_backfill / 同作者=author）。
+        """
+        yield from self._iter_novel_pages(
+            self.api.user_novels, max_pages, fixed={"user_id": user_id},
+            cursor=_offset_cursor(), lang_filter=self.only_chinese,
+            channel=channel, min_length=self.min_text_length,
+            min_length_series=self.min_text_length_series)
+
+    def author_novels(self, user_id, max_pages=2):
+        """同作者候选通道：翻某位作者最近的作品（候选⑦）。
+
+        与 user_novels 的差别只在跳过明细的来源标注（author），
+        便于事后核对"这条候选是哪个通道捞的"。
+        """
+        yield from self.user_novels(user_id, max_pages=max_pages, channel="author")
+
+    def peer_users(self, max_users=20, max_pages=3):
+        """迭代「口味相近的用户」（user_recommended 的 user_previews）。
+
+        这是同好收藏通道（候选⑧）的第一步：Pixiv 按你的收藏/浏览行为推荐的用户。
+        下一步用 peer_bookmarks 拉他们的公开小说收藏。
+
+        与推荐流（novel_recommended）的区别是证据来源完全不同：推荐流是
+        "算法猜你喜欢"，而同好收藏是"另一个跟你口味相近的人亲手收藏过"——
+        实测后者捞到的作品收藏数中位 1366（推荐流 517），且 81% 库里没见过。
+
+        max_users=0 表示不限（仍受 max_pages 保护）。
+        """
+        seen, offset = set(), None
+        for _ in range(max_pages):
+            kwargs = {}
+            if offset:
+                kwargs["offset"] = offset
+            try:
+                res = self.api.user_recommended(**kwargs)
+            except Exception as e:
+                # 与其它通道一致：瞬时故障重试一次，仍失败则本通道结束
+                self._wait()
+                try:
+                    res = self.api.user_recommended(**kwargs)
+                except Exception as e2:
+                    print(f"[警告] 拉取同好用户失败（本通道提前结束）：{e} / {e2}")
+                    break
+            previews = getattr(res, "user_previews", None) or []
+            fresh = 0
+            for p in previews:
+                u = (p or {}).get("user") or {}
+                uid = u.get("id")
+                if not uid or uid in seen:
+                    continue
+                seen.add(uid)
+                fresh += 1
+                yield u
+                if max_users and len(seen) >= max_users:
+                    return
+            self._wait()
+            next_url = getattr(res, "next_url", None)
+            if not next_url:
+                break
+            try:
+                offset = (self.api.parse_qs(next_url) or {}).get("offset")
+            except Exception:
+                break
+            if not offset or fresh == 0:
+                break
+
+    def peer_bookmarks(self, user_id, max_pages=1):
+        """迭代某位同好用户的**公开**小说收藏（同好收藏通道，候选⑧）。
+
+        只能用 restrict="public"：私密收藏对他人不可见。
+        `tag` 参数对**他人**无效（实测恒返回 0 部），所以语言过滤只能拉到
+        全量后自己按 only_chinese 判（由 _iter_novel_pages 统一处理）。
+        翻页游标是 max_bookmark_id（在 next_url 里），_iter_novel_pages 会自动跟随。
+        """
+        yield from self._iter_novel_pages(
+            self.api.user_bookmarks_novel, max_pages,
+            fixed={"user_id": user_id, "restrict": "public"},
+            lang_filter=self.only_chinese, channel="peer",
+            min_length=self.min_text_length,
+            min_length_series=self.min_text_length_series)
+
+    def series_novels(self, series_id, max_pages=5):
+        """迭代某个系列的全部章节（系列续章通道，候选⑨）。
+
+        novel_series 的翻页游标是 last_order（在 next_url 里），
+        由 _iter_novel_pages 自动跟随；返回体里没有 order 字段，
+        所以不能靠 cursor 兜底，只能依赖 next_url。
+        """
+        yield from self._iter_novel_pages(
+            self.api.novel_series, max_pages,
+            fixed={"series_id": series_id},
+            lang_filter=self.only_chinese, channel="series",
+            min_length=self.min_text_length,
+            min_length_series=self.min_text_length_series)
 
     def new_novels(self, max_pages=10):
         """迭代全站最新小说（novel_new）——新作候选来源（偏新，注意时间混淆）。
@@ -182,7 +433,8 @@ class PixivClient:
         yield from self._iter_novel_pages(
             self.api.novel_new, max_pages, cursor=_min_id_cursor,
             lang_filter=self.only_chinese, channel="new",
-            min_length=self.min_text_length)
+            min_length=self.min_text_length,
+            min_length_series=self.min_text_length_series)
 
     def search_novels(self, word, max_pages=3, sort="date_asc", search_target=None,
                       start_date=None, end_date=None):
@@ -203,4 +455,5 @@ class PixivClient:
         yield from self._iter_novel_pages(
             self.api.search_novel, max_pages, fixed=fixed,
             lang_filter=self.only_chinese, channel="search",
-            min_length=self.min_text_length)
+            min_length=self.min_text_length,
+            min_length_series=self.min_text_length_series)

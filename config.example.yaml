@@ -33,8 +33,48 @@ collect:
   follow_feed: true
   follow_aging_days: 7
   follow_max_pages: 20
+  # 候选②b 关注作者旧作回溯（一次性）：novel_follow 只回新作，作者的旧作抓不到；
+  # 回溯会逐个作者翻历史作品，把"发布满 min_age_days 天仍未收藏"的旧作直接判负。
+  # once=true 时跑完写标记，之后自动跳过；重跑：python collect_data.py --follow-backfill
+  follow_backfill: true
+  follow_backfill_once: true
+  follow_backfill_min_age_days: 30    # 只收发布满 N 天的旧作（新作留给关注流按老化窗口处理）
+  follow_backfill_max_users: 0        # 最多回溯多少位关注作者（0=全部）
+  follow_backfill_pages_per_user: 3   # 每位作者翻几页（每页约 30 部，最新在前）
+  follow_backfill_max_works: 2000     # 单次最多转负多少部（0=不限）
   # 推荐流/新作候选点击后的"过窗未收藏→转负"天数（未点击不会转负，见 README）
   feed_aging_days: 7
+  # 候选⑦同作者通道：你收藏过作品、但没关注的作者的近期作品（推荐流/关注流都覆盖不到）。
+  # 按收藏部数取前 N 位作者，翻他们的作品当候选（带最强的作者先验）。
+  # 成本 ≈ N × pages 次接口调用（默认 20×2，约 1 分钟）
+  author_feed: true
+  author_feed_max_authors: 20
+  author_feed_pages: 2
+  author_feed_days: 365      # 只收最近 N 天发布的作品（旧作交给回溯通道做负样本）
+  author_feed_min_works: 2   # 该作者至少被你收藏过 N 部才进候选池
+  # 每位作者在候选池里最多保留多少部未处理作品（报告同作者只展示 2 部，
+  # 池子堆满一位作者的几十章会把别的作者挤出去）
+  author_feed_max_pending_per_author: 10
+  # 候选⑧同好收藏通道：推荐流是"算法猜你喜欢"，实测连翻 25 页只产出 116 部唯一作品
+  # （去重率 86%）、库外仅 25 部——供给枯竭。同好收藏是独立证据源：
+  # user_recommended 取口味相近用户，拉他们的**公开**小说收藏。
+  # 实测 15 位同好捞出 130 部中文作品：81% 库外没见过、命中 top40 标签 100%、
+  # 收藏数中位 1366（推荐流 517）、现有模型打分中位 0.55（推荐流 0.37）。
+  # 成本 ≈ max_peers × pages 次接口调用（默认 20×1，约 30 秒）
+  peer_feed: true
+  peer_feed_max_peers: 20
+  peer_feed_pages: 1
+  # 每位同好在池中最多保留多少部未处理候选（收藏上千部的同好会占满池子）
+  peer_feed_max_pending_per_peer: 20
+  # 候选⑨系列续章通道：收藏过 26/29 章的系列，剩下 3 章是最强候选
+  # （同作者 + 同世界观 + 同一故事线），推荐流很少推系列中间章节。
+  # 取「收藏过 ≥ min_bookmarked 章」的系列，逐个 novel_series 翻全量章节；
+  # 库里最新章节就是最后收藏那章的系列直接跳过（省接口调用）
+  series_feed: true
+  series_feed_max_series: 30
+  series_feed_pages: 5
+  series_feed_min_bookmarked: 1
+  series_feed_max_new: 200   # 单次最多新增多少部系列续章候选（0=不限）
   # 候选③新作/检索采样（点击后才可能转负；数量限制避免单次抓取过多）
   easy_negatives: true
   easy_negative_count: 100
@@ -53,23 +93,36 @@ collect:
   easy_negative_auto_min_lift: 0.5
   # 语言过滤：抓取通道只保留中文作品（收藏永远不会被过滤）
   only_chinese: true
-  # 字数过滤：抓取通道只保留字数 ≥ 该值的作品（Pixiv 页面的「字数」），
-  # 短篇不入库；收藏不受影响；字数缺失时不误杀；0 = 关闭
-  min_text_length: 1500
+  # 字数过滤：抓取通道只保留字数 ≥ 该值的**单篇**作品（Pixiv 页面的「字数」）。
+  # **系列作品不受限**——系列里的一章可能只有几百字，按单章砍掉会断掉追更。
+  # 收藏不受影响；字数缺失时不误杀；0 = 关闭
+  min_text_length: 1000
+  # 系列作品的可选下限（默认 0 = 系列完全不筛）。系列里也有「作者的话」「新书公告」
+  # 这类几十字的占位章，设 300 可以把它们挡掉，同时正常章节（几百字以上）不受影响
+  min_text_length_series: 0
 
 
 # ============ 训练（train.py）============
 train:
   # logreg（逻辑回归）/ lightgbm（需 pip install lightgbm）/ two_tower（两塔，推荐）
   model: "two_tower"
-  # 收藏中最常出现的前 N 位作者做 one-hot，其余归"其他"
-  top_authors: 100
+  # 收藏中最常出现的前 N 位作者做 one-hot，其余归"其他"。
+  # 默认 0 = 关闭：加入「作者收藏率」偏好特征后，one-hot 对稀疏作者只是噪声
+  # （实测关闭后时间切分 AUC 更高）。想看某位作者的显式权重可调回 50~100
+  top_authors: 0
   # 额外的"非内容标签"：语言/篇幅/原创/时代等元数据标记（内置表之外的补充）。
   # 内置已有 中國語/中文/Chinese、短編/長編/連載/完結、創作/オリジナル、現代 等
   non_content_tags: []
   cv_folds: 5
-  # 逻辑回归正则强度的倒数（数据量大时不用调）
-  logreg_c: 1.0
+  # 逻辑回归正则强度的倒数（加入偏好率特征后 0.3 优于 1.0）
+  logreg_c: 0.3
+  # 偏好率特征（标签/作者/系列的平滑收藏率）的经验贝叶斯平滑强度：
+  # rate = (p + k·prior)/(n + k)，k 越大越保守。标签 8 / 作者 4 / 系列 4 为实测最优
+  pref_smoothing_tags: 8.0
+  pref_smoothing_authors: 4.0
+  pref_smoothing_series: 4.0
+  # 作者口味榜只统计至少有这么多部作品出现过的作者（防"1 部全收"霸榜）
+  pref_author_min_works: 3
   # 样本权重的时间衰减：每过这么多年权重减半（0 = 关闭）。让近期口味影响更大：
   # 一年前的收藏权重 0.5、更早保底 time_decay_min
   time_decay_half_life_days: 365
@@ -85,10 +138,17 @@ train:
   two_tower:
     combiner_c: 1.0
     fixed_fallback: true
+    # 口味塔的融合权重 b（p = sigmoid(logit(p_质量) + b·logit(p_口味))）。
+    # 等权 1.0 会放大更强口味塔的噪声，实测 0.5 在三个时间切点都更优
+    taste_weight: 0.5
   # 各负样本来源的训练权重（PU 式相对强度；数字越大越可信、影响越大）
   negative_weights:
     recommended_unbookmarked: 0.5   # 推荐流点击后过窗未收藏（难负样本，降权）
     follow_unbookmarked: 1.0        # 关注作者新作首次抓取后过窗未收藏
+    follow_backfill_unbookmarked: 0.8  # 关注作者旧作回溯（作者对口，但旧作可能没在 feed 里见过）
+    author_unbookmarked: 0.5        # 同作者通道的候选点击后过窗未收藏（与推荐流同级）
+    peer_unbookmarked: 0.7          # 同好收藏通道：别人收藏了、你点开读过却没收藏（证据比算法推荐强）
+    series_unbookmarked: 0.9        # 系列续章：同系列前面章节你收藏了，后面章节点开读过仍没收藏
     new_unbookmarked: 1.0           # 新作/检索采样点击后过窗（旧库历史行也沿用此权重）
     read_unbookmarked: 0.7          # 已读未收藏（Premium 阅读历史）
     clicked_unbookmarked: 0.7       # 报告里点开链接读过但没收藏
@@ -126,6 +186,9 @@ recommend:
   pages: 3
   # 报告最多展示条数
   top_n: 50
+  # 每次出报告参与重算的待处理候选上限（整池重算只要几秒；太小会让新采集、
+  # 还没分数的候选永远排不进池子）
+  pool_limit: 5000
   # 分数阈值（0~1）：低于该分不展示（0 = 不过滤）
   min_score: 0.0
   # 【探索位】从候选池 30%~70% 分位挑 N 部"模型拿不准"的作品补进报告尾部，
@@ -142,6 +205,10 @@ recommend:
   diversity: true
   mmr_lambda: 0.7
   max_per_author: 2
+  # 系列作品在报告里指向"系列第一章"（避免点进去从第 16 章开始读）。
+  # 新系列的解析结果缓存在 series_first 表，之后同系列不再调接口；
+  # 这里限制单次出报告最多解析几个新系列（0 = 不解析，按原章节展示）
+  series_lookup_max: 150
 
 
 # ============ 订阅标签（喜欢的标签的新作，单独区块推荐）============
@@ -166,5 +233,8 @@ output:
   serve_port: 8765
   # lan = 允许同一 Wi-Fi 的手机扫码打分；localhost = 仅本机
   listen: "lan"
+  # 手机版报告点作品标题时优先唤起 Pixiv App（pixiv://novels/<id>），
+  # 唤起失败自动回落网页版（Android 用 intent:// 由系统兜底，iOS 用 1.2 秒检测）
+  mobile_open_app: true
   # 报告页登录密码（留空则自动生成并存于 data/password，重启不变）
   password: ""

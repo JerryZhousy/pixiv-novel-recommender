@@ -6,6 +6,7 @@
 import bisect
 import json
 import math
+import re
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,48 @@ from jinja2 import Environment, FileSystemLoader
 
 from core import blocklist, db, features, settings
 from core.pixiv_client import PixivClient
+
+
+_JP_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+
+
+def _is_japanese(text):
+    """标签里出现平假名/片假名 → 当作日文，模板给它加 lang="ja"。
+
+    只用假名判断：日文标签离不开假名（送假名、助词、片假名词），而中文标签
+    （含「中文」「百合」这类汉字词）不含假名。中文作品挂日文系列标签（鬼滅の刃）
+    也会被正确标成日文——这正是我们想要的字形。
+    """
+    return bool(_JP_KANA_RE.search(str(text or "")))
+
+
+def _fmt_len(n):
+    """字数：过万就换"万字"，跟卡片上其它数字（♥ 1.0 万）保持同一套量纲。"""
+    try:
+        n = int(n or 0)
+    except (TypeError, ValueError):
+        return "–"
+    return f"{n / 10000:.1f} 万字" if n >= 10000 else f"{n} 字"
+
+
+def _fmt_num(n):
+    try:
+        n = int(n or 0)
+    except (TypeError, ValueError):
+        return "–"
+    return f"{n / 10000:.1f} 万" if n >= 10000 else str(n)
+
+
+def _fmt_series(name):
+    """系列名补书名号，但名字里**已经**带《》时不再套一层。
+
+    Pixiv 的 series_title 有时就是作品名（《人偶女仆》），直接套会渲染成
+    《《人偶女仆》》——线上报告里出现过 8 处。
+    """
+    s = str(name or "").strip()
+    if not s:
+        return ""
+    return s if s[0] in "《（(" else f"《{s}》"
 
 
 def resolve_blocked_tags(cfg):
@@ -147,9 +190,11 @@ def _better_count(pool_sorted, score):
 
 
 def tier_for(score, pool_sorted):
-    """按本次候选池的分位数分档（相对名次，不是概率）：前 20% 强推、前 50% 可看、其余略过。
+    """按传入分数集合的分位数分档（相对名次，不是概率）：前 20% 强推、前 50% 可看、其余略过。
 
-    pool_sorted 必须已按分数降序排列——调用方只排一次，避免逐条重排整个池子。
+    pool_sorted 必须是**将要展示的那批**分数（已降序），不是整个候选池——
+    按池子算会让前 20% 覆盖整个面板，三档退化成一档（见 main() 里的说明）。
+    调用方只排一次，避免逐条重排整个池子。
     """
     n = len(pool_sorted)
     if n == 0:
@@ -185,6 +230,9 @@ _SOURCE_BADGES = {
     "recommended_recent": "推荐流",
     "follow_recent": "关注作者",
     "new_recent": "新作采样",
+    "author_recent": "同作者",
+    "peer_recent": "同好收藏",
+    "series_recent": "系列续章",
 }
 
 
@@ -192,23 +240,116 @@ def to_item(rec, score, matched):
     tags = rec["tags"]
     if isinstance(tags, str):
         tags = json.loads(tags)
+    # 内容标签 vs 元数据标签（语言/篇幅/R-18 等）在**展示**层就分开：
+    # 训练侧早已用 is_content_tag 排除它们，报告却曾把「中文/中国语/Chinese/中國語」
+    # 逐条渲染成 chip——一部作品能挂 5 个同义语言标记，把真正的口味标签挤下去。
+    content_tags = [t for t in tags if features.is_content_tag(t)]
+    meta_tags = [t for t in tags if not features.is_content_tag(t)]
     return {
         "novel_id": rec["novel_id"],
         "title": rec["title"],
         "author": rec["user_name"],
         "url": novel_url(rec["novel_id"]),
         "tags": tags,
+        "tags_content": content_tags,
+        "meta_tags": meta_tags,
         "text_length": rec["text_length"],
         "total_bookmarks": rec["total_bookmarks"],
         "total_view": rec["total_view"],
         "is_series": bool(rec["is_series"]),
         "r18": bool(rec["r18"]),
         "series_title": rec["series_title"],
+        "series_id": rec.get("series_id"),
         "score": float(score),
         "score_pct": int(round(float(score) * 100)),
         "blocked_by": list(matched),
         "source_badge": _SOURCE_BADGES.get(rec.get("label_source"), ""),
     }
+
+
+def attach_explanations(model, pairs, series_likes=None, author_likes=None,
+                        top_k=3):
+    """给展示项补「命中」标签（模型 top-k 正贡献），失败只降级不报错。
+
+    pairs 是 [(item, rec)]：rec 是数据库行（特征来源），item 是渲染用的展示项。
+    解释来自同一个模型的同一份特征，因此与排序结果天然一致；旧模型/非线性格
+    （如 lightgbm）不支持时 explain_records 返回空列表，报告只是少一行。
+    """
+    if not pairs:
+        return
+    try:
+        expl = features.explain_records(
+            model, [r for _, r in pairs], top_k=top_k,
+            series_likes=series_likes, author_likes=author_likes)
+    except Exception as e:                      # noqa: BLE001 —— 解释是锦上添花
+        print(f"[提示] 「命中」标签生成失败，报告将不显示解释：{e}")
+        return
+    for (item, _), tags in zip(pairs, expl):
+        item["why_tags"] = tags
+
+
+
+def enrich_series(conn, client, items, max_lookups=60):
+    """系列作品改指向该系列的第一章（报告里点进去从第 1 章开始读）。
+
+    推荐命中的常是系列中间某章（"第 16 章 …"），直接点会从半截开始。这里解析出
+    系列第一章，报告就把标题/链接换成第一章，并标注共几章。
+
+    series_id 的解析顺序（越往后越贵）：
+      1. 行内已有 series_id —— 新采集的数据都有
+      2. 同系列标题下已解析过的兄弟行 —— 同一系列往往有多个章节在库里，免费
+      3. 接口 novel_detail 查一次 —— 老库的历史行（series_id 为 NULL），结果写回库
+    第一章信息缓存在 series_first 表，同一系列终身只查一次接口。
+
+    max_lookups 限制本次最多做几次接口调用（报告可能有几百条，全查太慢），
+    没轮到的下次出报告时接着补。返回本次补上"第一章"的条目数。
+    """
+    if client is None or not items:
+        return 0
+    budget = max(0, int(max_lookups or 0))
+    total_budget = budget
+    cache = {}       # series_id -> {"first_novel_id", "first_title", "chapter_count"} | None
+    title_map = {}   # 系列标题 -> series_id（同一批里多个章节共用，省一次查库/接口）
+    hits = 0
+    for it in items:
+        if not it.get("is_series"):
+            continue
+        title = it.get("series_title") or ""
+        sid = (it.get("series_id") or title_map.get(title)
+               or db.series_id_by_title(conn, title))
+        if not sid and budget > 0:
+            budget -= 1
+            if (total_budget - budget) % 25 == 0:
+                print(f"  系列解析中…（本次已调用 {total_budget - budget} 次接口）")
+            sid = client.novel_series_id(it["novel_id"])
+            if sid:
+                db.set_novel_series_id(conn, it["novel_id"], sid)
+        if not sid:
+            continue
+        it["series_id"] = sid
+        if title:
+            title_map[title] = sid
+        if sid not in cache:
+            info = db.get_series_first(conn, sid)
+            if not info and budget > 0:
+                budget -= 1
+                info = client.series_first(sid)
+                if info:
+                    db.save_series_first(conn, sid, info["first_novel_id"],
+                                         info.get("first_title"),
+                                         info.get("chapter_count"))
+            cache[sid] = info
+        info = cache[sid]
+        if not info or not info.get("first_novel_id"):
+            continue
+        it["first_novel_id"] = int(info["first_novel_id"])
+        it["first_title"] = info.get("first_title") or ""
+        it["chapter_count"] = int(info.get("chapter_count") or 0)
+        it["first_url"] = novel_url(it["first_novel_id"])
+        it["is_first_chapter"] = it["first_novel_id"] == it["novel_id"]
+        hits += 1
+    conn.commit()
+    return hits
 
 
 def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=7,
@@ -244,6 +385,7 @@ def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=
                                    author_likes=author_likes)
 
     shown, blocked_list, new_count = [], [], 0
+    pairs = []                                  # [(item, rec)] 供「命中」标签解释
     for (nid, n), rec, raw in zip(pending, recs, probs):
         if "is_bookmarked" not in n and not warned:
             warned = True
@@ -271,13 +413,15 @@ def score_feed(conn, feed, model, blocked_tags, boost_map=None, feed_aging_days=
             blocked_list.append(item)
         else:
             shown.append(item)
+            pairs.append((item, rec))
+    attach_explanations(model, pairs, series_likes, author_likes)
     conn.commit()
     return shown, blocked_list, new_count
 
 
 def pending_recommend_items(conn, model, blocked_tags, boost_map=None,
                             series_likes=None, author_likes=None, exclude_ids=None,
-                            limit=500):
+                            limit=5000, min_text_length=0):
     """补充尚未处理的历史候选，返回展示项（格式同 score_feed）。
 
     报告不应只含本次新抓的：窗口内曝光过、你还没处理的（label=NULL——没点链接
@@ -287,19 +431,29 @@ def pending_recommend_items(conn, model, blocked_tags, boost_map=None,
 
     分数用当前模型重算（与本次新作品同尺度混排），并同步刷新 scores；
     屏蔽按**当前**名单重判——所以取消屏蔽后，原本被屏蔽的作品会重新出现。
+
+    limit 是"本次参与重算的候选上限"（recommend.pool_limit，默认 5000）：
+    重算整池只要几秒（本机 4400 部约 3.7s），而按**旧分数**截断会让新采集的候选
+    （还没有分数 → COALESCE 成 0）永远排在后面、进不了池子——同作者通道刚捞回来的
+    作品就这样被无声吞掉了。排序改成"没展示过的优先 → 没评过分的优先 → 新的优先"，
+    万一池子超过上限，先算的也是真正没看过的新候选。
+
+    min_text_length：**展示侧**的字数兜底（与入库过滤同口径：只卡单篇，系列豁免）。
+    入库过滤只挡新数据，历史残留（规则上线前抓到的短篇）仍躺在库里，所以这里再挡一次。
     """
     boost_map = boost_map or {}
     exclude_ids = exclude_ids or set()
-    # 没在报告里出现过的排前面（展示过的写有 impressions.shown_at），让推荐、关注和
-    # 新作采样候选都能轮到；尚未评分的关注/新作也必须进入池子。
     rows = conn.execute(
         """SELECT n.* FROM novels n
            LEFT JOIN scores s ON s.novel_id = n.novel_id
            LEFT JOIN impressions i ON i.novel_id = n.novel_id
            WHERE n.label IS NULL
-             AND n.label_source IN ('recommended_recent', 'follow_recent', 'new_recent')
-           ORDER BY (i.shown_at IS NOT NULL) ASC, COALESCE(s.score, 0) DESC
-           LIMIT ?""", (int(limit),)).fetchall()
+             AND n.label_source IN ('recommended_recent', 'follow_recent', 'new_recent',
+                                    'author_recent', 'peer_recent', 'series_recent')
+             AND NOT (n.text_length > 0 AND n.text_length < ? AND n.is_series = 0)
+           ORDER BY (i.shown_at IS NOT NULL) ASC, (s.novel_id IS NULL) DESC,
+                    n.first_seen DESC
+           LIMIT ?""", (int(min_text_length or 0), int(limit))).fetchall()
     recs = [dict(r) for r in rows if r["novel_id"] not in exclude_ids]
     if not recs:
         return []
@@ -307,6 +461,7 @@ def pending_recommend_items(conn, model, blocked_tags, boost_map=None,
                                    author_likes=author_likes)
 
     items = []
+    pairs = []
     for rec, raw in zip(recs, probs):
         score = float(raw)
         tags = json.loads(rec["tags"]) if rec["tags"] else []
@@ -321,6 +476,8 @@ def pending_recommend_items(conn, model, blocked_tags, boost_map=None,
         item["boost_tags"] = matched_boost
         item["boosted"] = bool(matched_boost)
         items.append(item)
+        pairs.append((item, rec))
+    attach_explanations(model, pairs, series_likes, author_likes)
     conn.commit()
     return items
 
@@ -331,6 +488,12 @@ def render_report(cfg, shown, blocked_list, new_count, auc, sub_items=None,
     env = Environment(
         loader=FileSystemLoader(settings.PACKAGE_DIR), autoescape=True
     )
+    # 日文标签（入れ替わり / 立場逆転）在中文 lang 下会用中文字形渲染，假名与汉字
+    # 都变形。给它们单独标 lang="ja"，浏览器就会挑正确的日文字体回退。
+    env.filters["ja"] = _is_japanese
+    env.filters["fmtlen"] = _fmt_len
+    env.filters["fmtnum"] = _fmt_num
+    env.filters["series"] = _fmt_series
     tpl = env.get_template("report.mobile.html.j2" if mobile else "report.html.j2")
     return tpl.render(
         generated_at=datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -340,6 +503,8 @@ def render_report(cfg, shown, blocked_list, new_count, auc, sub_items=None,
         items=shown,
         sub_items=sub_items or [],
         blocked_items=blocked_list,
+        # 手机版：点击作品优先唤起 Pixiv App（pixiv://novels/<id>），失败回落网页版
+        open_app=bool((cfg.get("output") or {}).get("mobile_open_app", True)),
     )
 
 
@@ -396,6 +561,9 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
         "recommended_recent": float(cfg["collect"].get("feed_aging_days", 7)),
         "follow_recent": float(cfg["collect"].get("follow_aging_days", 7)),
         "new_recent": float(cfg["collect"].get("feed_aging_days", 7)),
+        "author_recent": float(cfg["collect"].get("feed_aging_days", 7)),
+        "peer_recent": float(cfg["collect"].get("feed_aging_days", 7)),
+        "series_recent": float(cfg["collect"].get("feed_aging_days", 7)),
     })
     if aged:
         print(f"[老化] {aged} 部过窗未标注作品已转为负样本，下次训练生效")
@@ -416,14 +584,17 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
             sub_items = subscribe.score_and_render_items(
                 conn, model, blocked_tags, boost_map,
                 max_items=scfg.get("max_items"),
-                window_days=scfg.get("lookback_days", scfg.get("first_days", 30)))
+                window_days=scfg.get("lookback_days", scfg.get("first_days", 30)),
+                min_text_length=int(cfg["collect"].get("min_text_length") or 0))
             print(f"[订阅] 本次推荐 {len(sub_items)} 部订阅新作")
         else:
             print("[订阅] 未配置订阅标签（subscribe.tags 或 auto_from_boost）")
     # 补充历史未处理作品：报告不只有本次新抓的，上次没处理的这次还在
     extra = pending_recommend_items(
         conn, model, blocked_tags, boost_map, series_likes=series_likes,
-        author_likes=author_likes, exclude_ids={i["novel_id"] for i in shown})
+        author_likes=author_likes, exclude_ids={i["novel_id"] for i in shown},
+        limit=int(cfg["recommend"].get("pool_limit", 5000)),
+        min_text_length=int(cfg["collect"].get("min_text_length") or 0))
     if extra:
         print(f"[推荐] 补充 {len(extra)} 部历史未处理作品（未读/未评分/未收藏）")
         shown = shown + extra
@@ -447,14 +618,24 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
     if explore_n and len(pool) > len(shown):
         shown = shown + exploration_items(pool, shown, explore_n)
 
-    pool_scores = [i["score"] for i in pool]
+    # 分档按**展示集合**算，不是整个候选池：池子通常有几百部，而报告只取前 top_n，
+    # 按池子算会导致「前 20%」几乎覆盖整个面板（实测 50 部里 43 部都是「强推」，
+    # 「略过」永远不出现，三档退化成一种）。按展示集合算，档位才等于"它在这批里的位置"。
+    shown_scores = sorted((i["score"] for i in shown), reverse=True)
     for rank, it in enumerate(shown, 1):
         it["rank"] = rank
-        it["tier"] = tier_for(it["score"], pool_scores)
+        it["tier"] = tier_for(it["score"], shown_scores)
         it["pool_total"] = len(pool)
-        better = _better_count(pool_scores, it["score"])
-        it["beat_pct"] = int(round(100 * (len(pool) - better) / len(pool))) if pool else 0
     blocked_list.sort(key=lambda i: -i["score"])
+
+    # 系列作品：展示项改成指向该系列第一章（避免点进去从中间某章开始读）
+    series_hits = enrich_series(
+        conn, client, shown + sub_items,
+        max_lookups=int(dcfg.get("series_lookup_max", 150)))
+    series_items = sum(1 for i in shown + sub_items if i.get("is_series"))
+    if series_hits:
+        print(f"[系列] {series_hits}/{series_items} 部系列作品已改为指向第一章"
+              f"（其余没有系列 id，或超出本次解析预算 series_lookup_max）")
 
     # 登记"在报告里出现过"（只影响下轮轮换，不算曝光）：曝光 = 你点开链接去读过
     # 或打过分（见 db._AGING_NEEDS_CLICKED / record_click）——只是展示过不算
