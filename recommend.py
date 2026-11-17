@@ -187,7 +187,15 @@ def apply_diversity(candidates, top_n, mmr_lambda=0.7, max_per_author=2):
     # 这里把标签集合/作者/分数摊平成并列数组（每个候选只 set 一次），
     # 并用 pen[i] 增量维护"与已选集合的最大相似度"——每选出一部只更新一遍，
     # 数学上与原式 max(sim(i, p) for p in picked) 完全等价。
-    tag_sets = [set(it["tags"]) for it in candidates]
+    def _mmr_tags(it):
+        tc = it.get("tags_content")
+        if tc:
+            return set(tc)
+        raw = it.get("tags") or ()
+        ct = {t for t in raw if features.is_content_tag(t)}
+        return ct if ct else set(raw)
+
+    tag_sets = [_mmr_tags(it) for it in candidates]
     authors = [it.get("author") for it in candidates]
     scores = [it["score"] for it in candidates]
     pen = [0.0] * n
@@ -225,27 +233,40 @@ def apply_diversity(candidates, top_n, mmr_lambda=0.7, max_per_author=2):
     return picked
 
 
-def exploration_items(pool, shown, n_slots):
+def exploration_items(pool, shown, n_slots, stratified=False):
     """探索位：从候选池 30%~70% 分位带挑 n_slots 部，补进报告尾部。
 
     纯按分展示只会收集头部反馈，模型永远不知道中游作品喜不喜欢（反馈闭环）。
     探索项打上 explore 标记（模板渲染「🧪 探索」徽章）；被点开后走
     clicked_unbookmarked / 收藏 等通道，比头部作品的反馈更有信息量。
     pool 必须已按分数降序；已在 shown 里的不重复选；分位带不足时有多少给多少。
+    stratified=True 时在 30%~70% 分位带内等距分层抽样，避免探索槽位全部挤在 30% 上界。
     """
+    if n_slots <= 0:
+        return []
     n = len(pool)
     lo = max(1, math.ceil(n * 0.3))
     hi = max(1, math.ceil(n * 0.7))
     shown_ids = {i["novel_id"] for i in shown}
-    picks = []
-    for rank, it in enumerate(pool, 1):
-        if len(picks) >= n_slots:
-            break
-        if not (lo <= rank <= hi) or it["novel_id"] in shown_ids:
-            continue
+    band = [it for rank, it in enumerate(pool, 1)
+            if lo <= rank <= hi and it["novel_id"] not in shown_ids]
+    if not band:
+        return []
+    if stratified and len(band) > n_slots:
+        if n_slots == 1:
+            indices = [len(band) // 2]
+        else:
+            indices = []
+            for k in range(n_slots):
+                idx = int(round(k * (len(band) - 1) / (n_slots - 1)))
+                if idx not in indices:
+                    indices.append(idx)
+        chosen = [band[idx] for idx in indices]
+    else:
+        chosen = band[:n_slots]
+    for it in chosen:
         it["explore"] = True
-        picks.append(it)
-    return picks
+    return chosen
 
 
 def dedupe_series(items):

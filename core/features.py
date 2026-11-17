@@ -101,7 +101,7 @@ FEATURE_COLUMNS = [
     "bookmark_density", "view_bookmark_rate", "author_likes",
     "is_series", "r18", "wish_badge",
     # 偏好率（由 PreferenceStats 计算，见类注释）：标签/作者/系列的平滑收藏率
-    "tag_rate_mean", "tag_rate_max", "tag_hit_frac",
+    "tag_rate_mean", "tag_rate_max", "tag_rate_min", "tag_hit_frac",
     "author_rate", "author_n", "series_rate",
 ]
 COUNT_COLS = ["text_length", "total_bookmarks", "total_view", "series_likes", "users_badge",
@@ -110,7 +110,7 @@ COUNT_COLS = ["text_length", "total_bookmarks", "total_view", "series_likes", "u
 # 混进"仅元数据"基线会让混淆诊断失去意义）
 PERSONAL_COUNT_COLS = ["author_likes"]
 # 偏好率列（概率量，0~1，已由平滑约束在合理区间）：只做标准化，不能套 log1p
-RATE_COLS = ["tag_rate_mean", "tag_rate_max", "tag_hit_frac", "author_rate", "series_rate"]
+RATE_COLS = ["tag_rate_mean", "tag_rate_max", "tag_rate_min", "tag_hit_frac", "author_rate", "series_rate"]
 # 偏好计数（作者作品数）：与其它计数一样 log1p + 标准化
 PREF_COUNT_COLS = ["author_n"]
 PREF_COLS = RATE_COLS + PREF_COUNT_COLS
@@ -134,6 +134,7 @@ FLAG_NAME_MAP = {"is_series": "是否系列", "r18": "R-18", "wish_badge": "続�
 RATE_NAME_MAP = {
     "tag_rate_mean": "标签收藏率均值",
     "tag_rate_max": "标签收藏率最高",
+    "tag_rate_min": "标签收藏率最低",
     "tag_hit_frac": "已知标签占比",
     "author_rate": "作者收藏率",
     "author_n": "作者作品数",
@@ -180,10 +181,10 @@ class PreferenceStats:
 
     @classmethod
     def from_rows(cls, rows, k_tag=8.0, k_author=4.0, k_series=4.0):
-        """从已标注行构建（label=1 视为收藏；-1/0 视为未收藏）。"""
-        rows = list(rows or [])
+        """从已标注行构建（label=1 视为收藏；-1/0 视为未收藏；排除 explicit_mid）。"""
+        rows = [r for r in (rows or []) if r.get("label_source") != "explicit_mid"]
         if not rows:
-            return cls(0.5)
+            return cls(0.5, k_tag=k_tag, k_author=k_author, k_series=k_series)
         prior = float(np.mean([1 if r.get("label") == 1 else 0 for r in rows]))
         tags, auth, ser = [], [], []
         for r in rows:
@@ -207,8 +208,12 @@ class PreferenceStats:
                    k_tag, k_author, k_series)
 
     # ---------- 使用 ----------
-    def features(self, rec):
-        """单部作品的偏好率特征（缺统计时回落到 prior，即中性）。"""
+    def features(self, rec, leave_one_out=False):
+        """单部作品的偏好率特征（缺统计时回落到 prior，即中性）。
+
+        leave_one_out=True 时（构建训练集特征矩阵），自动从标签/作者/系列计数中
+        扣除当前样本自身的 (1, lab) 贡献，消除独苗作者/冷门标签的靶向目标自泄露。
+        """
         prior = self.prior
         tl = rec.get("tags") or []
         if isinstance(tl, str):
@@ -216,18 +221,62 @@ class PreferenceStats:
                 tl = json.loads(tl)
             except (ValueError, TypeError):
                 tl = []
-        content = [t for t in tl if is_content_tag(t)]
-        vals = [self.tag[t][2] for t in content if t in self.tag]
-        au = self.author.get(str(rec["user_id"]) if rec.get("user_id") else "")
-        se = self.series.get(rec.get("series_title") or "")
+        content = list(dict.fromkeys(t for t in tl if is_content_tag(t)))
+        has_self = bool(leave_one_out and rec.get("label") is not None
+                        and rec.get("label_source") != "explicit_mid")
+        lab = 1 if rec.get("label") == 1 else 0
+
+        vals = []
+        for t in content:
+            if t not in self.tag:
+                continue
+            n_t, p_t, rate_t = self.tag[t]
+            if has_self:
+                n_t = max(0, int(n_t) - 1)
+                p_t = max(0, int(p_t) - lab)
+                if n_t > 0:
+                    vals.append((p_t + self.k_tag * prior) / (n_t + self.k_tag))
+            else:
+                vals.append(rate_t)
+
+        uid_key = str(rec["user_id"]) if rec.get("user_id") else ""
+        au = self.author.get(uid_key)
+        if au:
+            n_a, p_a, rate_a = au
+            if has_self and uid_key:
+                n_a = max(0, int(n_a) - 1)
+                p_a = max(0, int(p_a) - lab)
+                author_rate = float((p_a + self.k_author * prior) / (n_a + self.k_author)) if n_a > 0 else prior
+                author_n = float(n_a)
+            else:
+                author_rate = float(rate_a)
+                author_n = float(n_a)
+        else:
+            author_rate = prior
+            author_n = 0.0
+
+        st_title = rec.get("series_title") or ""
+        se = self.series.get(st_title)
+        if se:
+            n_s, p_s, rate_s = se
+            if has_self and rec.get("is_series") and st_title:
+                n_s = max(0, int(n_s) - 1)
+                p_s = max(0, int(p_s) - lab)
+                series_rate = float((p_s + self.k_series * prior) / (n_s + self.k_series)) if n_s > 0 else prior
+            else:
+                series_rate = float(rate_s)
+        else:
+            series_rate = prior
+
         return {
             "tag_rate_mean": float(np.mean(vals)) if vals else prior,
             "tag_rate_max": float(np.max(vals)) if vals else prior,
+            "tag_rate_min": float(np.min(vals)) if vals else prior,
             # 已知标签占比：这部作品的标签有多少是模型见过的（衡量"可解释程度"）
             "tag_hit_frac": (float(len(vals)) / len(content)) if content else 0.0,
-            "author_rate": float(au[2]) if au else prior,
-            "author_n": float(au[0]) if au else 0.0,
-            "series_rate": float(se[2]) if se else prior,
+            "author_rate": author_rate,
+            "author_n": author_n,
+            "series_rate": series_rate,
         }
 
     def top_authors(self, n=10, min_works=3):
@@ -306,7 +355,7 @@ def split_tag(tag):
 
 
 def record_to_feature_row(rec, top_authors, series_likes=None, author_likes=None,
-                          stats=None):
+                          stats=None, leave_one_out=False):
     """数据库行（或 parse_novel 结果）→ 特征行 dict。
 
     series_likes：{系列名: 同系列已收藏部数}（db.series_like_counts 的结果），
@@ -336,8 +385,16 @@ def record_to_feature_row(rec, top_authors, series_likes=None, author_likes=None
         # 比值特征：分母下限 1.0 防除零；无浏览/短篇不会冒出天文数字
         "bookmark_density": bm / max(tl, 1.0),
         "view_bookmark_rate": bm / max(tv, 1.0),
-        "series_likes": float((series_likes or {}).get(st, 0)),
-        "author_likes": float((author_likes or {}).get(str(uid) if uid is not None else "", 0)),
+        "series_likes": max(
+            0.0,
+            float((series_likes or {}).get(st, 0))
+            - (1.0 if (leave_one_out and rec.get("label") == 1 and rec.get("is_series") and st) else 0.0),
+        ),
+        "author_likes": max(
+            0.0,
+            float((author_likes or {}).get(str(uid) if uid is not None else "", 0))
+            - (1.0 if (leave_one_out and rec.get("label") == 1 and uid is not None and str(uid)) else 0.0),
+        ),
         "users_badge": float(extract_users_badge(tags)),
         "wish_badge": float(extract_wish_badge(tags)),
         # 不把"发布距今"作为特征：它是时间混淆的主要载体（推荐流偏新→易被标负）；
@@ -346,15 +403,22 @@ def record_to_feature_row(rec, top_authors, series_likes=None, author_likes=None
         "is_series": int(bool(rec.get("is_series"))),
         "r18": int(bool(rec.get("r18"))),
     }
-    row.update(stats.features(rec) if stats is not None
+    row.update(stats.features(rec, leave_one_out=leave_one_out) if stats is not None
                else {c: (0.0 if c == "author_n" else 0.5) for c in PREF_COLS})
     return row
 
 
-def build_frame(records, top_authors, series_likes=None, author_likes=None, stats=None):
+def build_frame(records, top_authors, series_likes=None, author_likes=None,
+                stats=None, leave_one_out=False):
     import pandas as pd
-    rows = [record_to_feature_row(r, top_authors, series_likes, author_likes, stats)
-            for r in records]
+    if isinstance(leave_one_out, bool):
+        loo_fn = lambda _i: leave_one_out
+    else:
+        loo_idx = {int(x) for x in leave_one_out}
+        loo_fn = lambda i: (i in loo_idx)
+    rows = [record_to_feature_row(r, top_authors, series_likes, author_likes,
+                                  stats, leave_one_out=loo_fn(i))
+            for i, r in enumerate(records)]
     return pd.DataFrame(rows, columns=FEATURE_COLUMNS)
 
 

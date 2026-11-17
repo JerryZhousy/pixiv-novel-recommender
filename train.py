@@ -248,9 +248,14 @@ def temporal_eval(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10, numeric_only
     top = set() if numeric_only else features.top_author_ids(tr_rows, int(tcfg["top_authors"]))
     sl = None if numeric_only else features.series_like_counts_from_rows(tr_rows)
     al = None if numeric_only else features.author_like_counts_from_rows(tr_rows)
-    # 偏好率统计只从训练段构建（用全量会让留出期标签泄漏进特征）
-    st = None if numeric_only else features.PreferenceStats.from_rows(tr_rows)
-    X = features.build_frame(rows, top, sl, al, st)
+    # 偏好率统计只从训练段构建（用全量会让留出期标签泄漏进特征），且训练行启用留一法防自泄漏
+    st = None if numeric_only else features.PreferenceStats.from_rows(
+        tr_rows,
+        k_tag=float(tcfg.get("pref_smoothing_tags", 8.0)),
+        k_author=float(tcfg.get("pref_smoothing_authors", 4.0)),
+        k_series=float(tcfg.get("pref_smoothing_series", 4.0)),
+    )
+    X = features.build_frame(rows, top, sl, al, st, leave_one_out=tr_idx)
     pipe = clone(features.build_pipeline(tcfg, numeric_only=numeric_only))
     pipe.fit(X.iloc[tr_idx], y_bin[tr_idx], clf__sample_weight=w[tr_idx])
     proba = pipe.predict_proba(X.iloc[ev_idx])[:, 1]
@@ -346,8 +351,13 @@ def _temporal_towers(rows, tcfg, y_bin, times, w, eval_frac=0.2):
     top = features.top_author_ids(tr_rows, int(tcfg["top_authors"]))
     sl = features.series_like_counts_from_rows(tr_rows)
     al = features.author_like_counts_from_rows(tr_rows)
-    st = features.PreferenceStats.from_rows(tr_rows)
-    X = features.build_frame(rows, top, sl, al, st)
+    st = features.PreferenceStats.from_rows(
+        tr_rows,
+        k_tag=float(tcfg.get("pref_smoothing_tags", 8.0)),
+        k_author=float(tcfg.get("pref_smoothing_authors", 4.0)),
+        k_series=float(tcfg.get("pref_smoothing_series", 4.0)),
+    )
+    X = features.build_frame(rows, top, sl, al, st, leave_one_out=tr_idx)
 
     quality = features.build_pipeline(tcfg, numeric_only=True)
     taste = features.build_pipeline(tcfg, taste_only=True)
@@ -547,7 +557,8 @@ def fit_two_tower(rows, tcfg, y_bin, w, top_authors, series_likes, author_likes=
     """全量数据拟合两塔 + 全量 OOF 拟合组合器，返回 TwoTowerScorer。"""
     from sklearn.base import clone
 
-    X = features.build_frame(rows, top_authors, series_likes, author_likes, stats)
+    X = features.build_frame(rows, top_authors, series_likes, author_likes, stats,
+                             leave_one_out=True)
     quality = features.build_pipeline(tcfg, numeric_only=True)
     taste = features.build_pipeline(tcfg, taste_only=True)
     n_splits = min(int(tcfg["cv_folds"]),
@@ -620,7 +631,8 @@ def main(cfg=None, db_path=None, model_path=None):
         k_author=float(tcfg.get("pref_smoothing_authors", 4.0)),
         k_series=float(tcfg.get("pref_smoothing_series", 4.0)),
     )
-    X = features.build_frame(rows, top_authors, series_likes, author_likes, stats)
+    X = features.build_frame(rows, top_authors, series_likes, author_likes, stats,
+                             leave_one_out=True)
     pipeline = features.build_pipeline(tcfg)
     times = np.array([_ts(r.get("create_date")) for r in rows])
 

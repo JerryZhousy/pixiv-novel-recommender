@@ -3257,6 +3257,77 @@ def main():
         conn_b.close()
         print(f"{PASS_MARK} 分来源 Logit 校准：未满 300 曝光/15 点击强制 0 偏置，达标后经验贝叶斯校准生效")
 
+        # ---- 5.4 推荐核心算法增强：留一法防自泄露（LOO）、木桶短板 tag_rate_min、MMR 内容标签去噪、分层探索 ----
+        loo_rows = [
+            # 独苗正样本作者 888、独苗系列 "独苗系列"、独苗标签 "孤本神作"
+            {"label": 1, "label_source": "bookmark", "user_id": 888, "is_series": 1,
+             "series_title": "独苗系列", "tags": ["百合", "孤本神作"]},
+            {"label": 1, "label_source": "bookmark", "user_id": 801, "is_series": 0,
+             "series_title": "", "tags": ["百合"]},
+            {"label": 0, "label_source": "dislike", "user_id": 802, "is_series": 0,
+             "series_title": "", "tags": ["NTR"]},
+            {"label": 0, "label_source": "dislike", "user_id": 803, "is_series": 0,
+             "series_title": "", "tags": ["NTR"]},
+            # explicit_mid 不应计入收藏率统计
+            {"label": 0, "label_source": "explicit_mid", "user_id": 801, "is_series": 0,
+             "series_title": "", "tags": ["百合"]},
+        ]
+        st_loo = features.PreferenceStats.from_rows(loo_rows, k_tag=4.0, k_author=4.0, k_series=4.0)
+        assert abs(st_loo.prior - 0.5) < 1e-9, f"explicit_mid 应排除在 prior 统计外: {st_loo.prior}"
+        sl_loo = features.series_like_counts_from_rows(loo_rows)
+        al_loo = features.author_like_counts_from_rows(loo_rows)
+
+        # 训练态（leave_one_out=True）：独苗正样本扣除自身后应回落到中性先验与 0 计数，杜绝自泄露
+        row_train = features.record_to_feature_row(
+            loo_rows[0], set(), series_likes=sl_loo, author_likes=al_loo,
+            stats=st_loo, leave_one_out=True,
+        )
+        assert row_train["author_likes"] == 0.0 and row_train["series_likes"] == 0.0, \
+            f"LOO 训练态下独苗作者/系列收藏数应归零: {row_train}"
+        assert row_train["author_n"] == 0.0 and abs(row_train["author_rate"] - st_loo.prior) < 1e-9, \
+            f"LOO 训练态下独苗作者收藏率应回落 prior: {row_train}"
+        assert abs(row_train["series_rate"] - st_loo.prior) < 1e-9, \
+            f"LOO 训练态下独苗系列收藏率应回落 prior: {row_train}"
+        # 推理态（leave_one_out=False）：同作者/同系列新作打分时正常享受历史收藏信号
+        row_infer = features.record_to_feature_row(
+            loo_rows[0], set(), series_likes=sl_loo, author_likes=al_loo,
+            stats=st_loo, leave_one_out=False,
+        )
+        assert row_infer["author_likes"] == 1.0 and row_infer["series_likes"] == 1.0, \
+            f"推理态下应保留历史作者/系列收藏计数: {row_infer}"
+        assert row_infer["author_n"] == 1.0 and row_infer["author_rate"] > st_loo.prior, \
+            f"推理态下应保留历史作者收藏率: {row_infer}"
+        # build_frame 支持按索引集合指定 LOO（供时间切分仅对 tr_idx 启用 LOO）
+        df_mixed = features.build_frame(loo_rows[:2], set(), sl_loo, al_loo, st_loo, leave_one_out={0})
+        assert df_mixed["author_likes"].iloc[0] == 0.0 and df_mixed["author_likes"].iloc[1] == 1.0, \
+            f"按索引集合控制 LOO 失败: {df_mixed['author_likes'].tolist()}"
+
+        # 木桶短板特征 tag_rate_min：好标签 + 雷标签混合时，min 能敏锐捕捉雷区短板
+        mixed_rec = {"tags": ["百合", "NTR"], "user_id": 999}
+        f_mix = st_loo.features(mixed_rec)
+        assert f_mix["tag_rate_min"] < st_loo.prior < f_mix["tag_rate_max"], \
+            f"tag_rate_min 应低于 prior 且低于 tag_rate_max: {f_mix}"
+        assert f_mix["tag_rate_min"] < f_mix["tag_rate_mean"] < f_mix["tag_rate_max"], \
+            f"好坏标签混合时应满足 min < mean < max: {f_mix}"
+
+        # MMR 内容标签去噪：共享非内容元数据标签（中文/オリジナル/短編）但题材完全不同的作品不应被误判相似
+        mmr_pool = [
+            {"novel_id": 901, "score": 0.90, "tags": ["中文", "オリジナル", "短編", "百合"], "author": "甲"},
+            {"novel_id": 902, "score": 0.89, "tags": ["中文", "オリジナル", "短編", "机甲"], "author": "乙"},
+            {"novel_id": 903, "score": 0.80, "tags": ["奇幻"], "author": "丙"},
+        ]
+        mmr_picked = recommend.apply_diversity(mmr_pool, top_n=2, mmr_lambda=0.5, max_per_author=2)
+        assert [x["novel_id"] for x in mmr_picked] == [901, 902], \
+            f"MMR 应忽略非内容元数据标签，不误伤不同题材高分作品: {[x['novel_id'] for x in mmr_picked]}"
+
+        # 分层分位数探索：stratified=True 时均匀跨越 30%~70% 分位带首尾与中段
+        exp_pool = [{"novel_id": 1000 + i, "score": round(0.95 - i * 0.03, 4), "tags": ["奇幻"]}
+                    for i in range(20)]
+        exp_strat = recommend.exploration_items(exp_pool, exp_pool[:5], 3, stratified=True)
+        assert [x["novel_id"] for x in exp_strat] == [1005, 1009, 1013], \
+            f"分层探索应均匀覆盖 30%~70% 分位带首中尾: {[x['novel_id'] for x in exp_strat]}"
+        print(f"{PASS_MARK} 推荐算法增强：LOO 留一法防自泄露 + tag_rate_min 雷区短板 + MMR 内容标签去噪 + 分位数分层探索")
+
         conn.close()
         print("\n全部冒烟测试通过 ✔")
     finally:
