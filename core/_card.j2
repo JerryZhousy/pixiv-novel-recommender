@@ -1,23 +1,25 @@
-{# 单个标签 chip：命中（模型贡献）/ 高价值（配置加权）用不同底色，
-   日文标签单独标 lang 以拿到正确的字形。 #}
-{% macro tagchip(t, hit=False, boosted=False) -%}
-<span class="tag{% if hit %} tag--hit{% endif %}{% if boosted %} tag--boost{% endif %}"
+{# 单个标签 chip：命中（模型贡献）/ 高价值（配置加权）/ 已降权（配置减分）用不同底色，
+   日文标签单独标 lang 以拿到正确的字形。倍率 <1 时是**降权**，不能挂 ★ 高价值，
+   否则一部被压分的作品看起来像被推荐加权了。 #}
+{% macro tagchip(t, hit=False, boosted=False, penalized=False) -%}
+<span class="tag{% if hit and not penalized %} tag--hit{% endif %}{% if boosted %} tag--boost{% endif %}{% if penalized %} tag--penalty{% endif %}"
   {%- if t | ja %} lang="ja"{% endif %}
-  {%- if boosted %} title="高价值标签（已加权）"{% endif %}>{% if boosted %}★ {% endif %}{{ t }}</span>
+  {%- if boosted %} title="高价值标签（已加权）"{% elif penalized %} title="低价值标签（已降权）"{% endif %}>{% if boosted %}★ {% elif penalized %}↓ {% endif %}{{ t }}</span>
 {%- endmacro %}
 
 {# 作品卡片：电脑版与手机版共用同一份 markup。
-   两个模板各 include 一次，面板（推荐/订阅）只是传入不同的 items 列表——
-   以前是 4 份几乎一样的卡片 HTML（桌面×2 + 手机×2），改一处要改四处。
+   两个模板各 include 一次，只是 mobile 参数不同——以前是 4 份几乎一样的卡片
+   HTML（桌面×2 + 手机×2），改一处要改四处。
 
    参数：
      it        展示项（recommend.to_item 的产物 + rank/tier/why_tags 等）
      mobile    手机版：链接额外带 data-web（App 唤起失败时回落网页版）
-     show_rank 订阅面板不显示名次（订阅是按标签抓的，名次没有意义） #}
+     show_rank 是否显示名次（默认显示；所有来源混排后名次对每部作品都有意义） #}
 {% macro card(it, mobile=False, show_rank=True) %}
   {# 旧数据/测试构造的 item 可能没有这些键：一律给安全默认值 #}
-  {% set content = it.tags_content if it.tags_content is defined else it.tags %}
+  {% set content = (it.tags_content if it.tags_content is defined else it.tags) | default([], true) %}
   {% set boost = it.boost_tags if it.boost_tags is defined else [] %}
+  {% set penalty = it.penalty_tags if it.penalty_tags is defined else [] %}
   {% set why = it.why_tags if it.why_tags is defined else [] %}
   {# 「命中」= 模型给出的正向贡献标签；只保留确实挂在这部作品上的（防止版本漂移） #}
   {% set hits = why | select('in', content) | list %}
@@ -25,7 +27,17 @@
   {% set shown_others = others[:3] %}
   {% set rest = others[3:] %}
   {% set tcls = 't3' if it.tier == '强推' else ('t2' if it.tier == '可看' else 't1') %}
-<article class="card" data-id="{{ it.novel_id }}" tabindex="0">
+{# data-tags：标签筛选栏按它过滤。用单引号包属性，JSON 里的双引号就不会破结构
+   （tojson 会把 < > & ' 转义成 \u 形式，中文标签保持原样便于阅读）
+   data-source / data-srank / data-stier：来源视图按它们切列表并重排名次、重算档位
+   data-rank：混排名次（来源视图切回混排时用它复原）
+   source_only 的卡默认 hidden：它们是「来源视图」专用卡，点来源 chip 才出现，
+   所以不点筛选时页面仍然是混排的 200 部 #}
+<article class="card" data-id="{{ it.novel_id }}" data-tags='{{ content | tojson }}'
+         data-source="{{ it.label_source or '' }}"
+         data-rank="{{ it.rank or '' }}" data-srank="{{ it.source_rank or '' }}"
+         data-tier="{{ it.tier or '' }}" data-stier="{{ it.source_tier or '' }}" tabindex="0"
+         {%- if it.source_only %} hidden data-extra="1"{% endif %}>
   <div class="card-done">
     <span class="ok" data-done-msg>✓ 已标记</span>
     {# 折叠后仍保留标题：连打几部之后，"撤销"要知道撤的是哪一部 #}
@@ -36,7 +48,7 @@
     <div class="card-top">
       <input type="checkbox" class="selbox" data-id="{{ it.novel_id }}"
              aria-label="选择《{{ it.title }}》">
-      {% if show_rank and it.rank %}<span class="rank">{{ it.rank }}</span>{% endif %}
+      {% if show_rank %}<span class="rank">{{ it.rank or '' }}</span>{% endif %}
       <div class="card-head">
         <a class="title" href="{{ it.first_url or it.url }}" target="_blank" rel="noopener"
            data-id="{{ it.novel_id }}"
@@ -47,10 +59,21 @@
            onclick="return openRead(this)">{{ it.first_title or it.title }}</a>
         <div class="meta">
           <span>{{ it.author }}</span>
+          {#- 系列作品三个分支都要带系列名：
+              解析到第一章的（first_novel_id）标题会被换成「第 1 章 …」，此时**只有**
+              系列名能说明这是哪部作品，不能只留「1/16 · 共 16 章」；
+              **系列续章**（series_recent）刻意不改指向——保留它自己那一章的标题和
+              链接，只标总章数，否则等于让你从读过的第一章重新开始；
+              其余（is_series 但没解析到）只有系列名。
+              系列名和章节数拆成两个 span：手机版一行放不下时，章节数整体换行，
+              而不是把「共 58 章」拆成「共 58」+「章」。 #}
           {%- if it.first_novel_id %}<span class="dot">·</span>
-          <span>系列 1/{{ it.chapter_count or '?' }}{% if it.chapter_count %} · 共 {{ it.chapter_count }} 章{% endif %}</span>
+          <span>系列{% if it.series_title %}{{ it.series_title | series }}{% endif %}</span>
+          <span class="chap">1/{{ it.chapter_count or '?' }}{% if it.chapter_count %} · 共&nbsp;{{ it.chapter_count }}&nbsp;章{% endif %}</span>
           {%- elif it.is_series %}<span class="dot">·</span>
-          <span>系列{% if it.series_title %}{{ it.series_title | series }}{% endif %}</span>{% endif %}
+          <span>系列{% if it.series_title %}{{ it.series_title | series }}{% endif %}</span>
+          {%- if it.chapter_count %}<span class="chap">共&nbsp;{{ it.chapter_count }}&nbsp;章</span>{% endif %}
+          {%- endif %}
           {%- if it.r18 %}<span class="dot">·</span><span class="r18">R-18</span>{% endif %}
           <span class="dot">·</span><span class="num">{{ it.text_length | fmtlen }}</span>
           <span class="dot">·</span><span class="num">♥ {{ it.total_bookmarks | fmtnum }}</span>
@@ -66,13 +89,13 @@
        语言/篇幅/R-18 这类元数据标签已经在 to_item 里拆到 meta_tags，不再占 chip。 #}
     <div class="tags">
       {%- if hits %}<span class="tags-label">命中</span>{% endif %}
-      {%- for t in hits %}{{ tagchip(t, hit=True, boosted=(t in boost)) }}{% endfor %}
+      {%- for t in hits %}{{ tagchip(t, hit=True, boosted=(t in boost), penalized=(t in penalty)) }}{% endfor %}
       {%- if hits and others %}<span class="tags-sep" aria-hidden="true"></span>{% endif %}
-      {%- for t in shown_others %}{{ tagchip(t, boosted=(t in boost)) }}{% endfor %}
+      {%- for t in shown_others %}{{ tagchip(t, boosted=(t in boost), penalized=(t in penalty)) }}{% endfor %}
       {%- if rest %}
       <button type="button" class="tag-more" data-more aria-expanded="false">+{{ rest | length }}</button>
       <span class="tags-rest" hidden>
-        {%- for t in rest %}{{ tagchip(t, boosted=(t in boost)) }}{% endfor %}
+        {%- for t in rest %}{{ tagchip(t, boosted=(t in boost), penalized=(t in penalty)) }}{% endfor %}
       </span>
       {%- endif %}
     </div>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- 本地缓存与待回传队列都值得备份：换机后能立刻继续用（不含 pixiv 凭据） -->
+    <include domain="file" path="pnr/" />
+    <include domain="sharedpref" path="pnr_prefs.xml" />
+</full-backup-content>

@@ -26,8 +26,7 @@
       <span class="sep">|</span>
       <span>本次新评分 {{ total_scored }} 部</span>
       <span class="sep">|</span>
-      <span>展示 {{ items|length }} 部</span>
-      {% if sub_items %}<span class="sep">|</span><span>订阅新作 {{ sub_items|length }} 部</span>{% endif %}
+      <span>混排展示 {{ main_count }} 部{% if sub_count %}（订阅标签 {{ sub_count }} 部）{% endif %}</span>
       <span class="sep">|</span>
       <span>屏蔽 {{ blocked_items|length }} 部</span>
     </div>
@@ -42,24 +41,44 @@
     </details>
   </header>
 
-  {% set has_rec = items|length > 0 %}
-  {% set has_sub = sub_items|length > 0 %}
-
-  {% if has_rec and has_sub %}
-  <div class="tabs" role="tablist">
-    <button class="tab active" role="tab" aria-selected="true" aria-controls="panel-rec"
-            data-panel="rec">📖 推荐 <span class="n">{{ items|length }}</span></button>
-    <button class="tab" role="tab" aria-selected="false" aria-controls="panel-sub"
-            data-panel="sub">📬 订阅标签 <span class="n">{{ sub_items|length }}</span></button>
-  </div>
-  {% endif %}
-
-  {% if has_rec or has_sub %}
+  {# 所有通道的作品在同一个列表里按分数混排：以前拆成「推荐」「订阅标签」两个
+     可切换面板，两批作品各自排序、永远不互相比较，等于订阅面板里的第 1 名
+     可能比推荐面板里的第 50 名分还低，却排得更靠前。来源只体现在卡片徽标上。 #}
+  {% if items %}
   <div class="filterbar">
     <input type="search" id="filter" autocomplete="off"
-           placeholder="筛选当前面板：标题 / 作者 / 标签" aria-label="筛选作品">
+           placeholder="筛选：标题 / 作者 / 标签" aria-label="筛选作品">
     <span class="fcount" id="fcount"></span>
   </div>
+  {% if source_facets %}
+  {# 来源筛选：混排之后"同好收藏今天给了几部"靠肉眼找徽标是找不到的
+     （200 部里 15 部，徽标在元信息行尾），点一下就切到那条通道自己的榜单。
+     单选语义：来源互斥，点已选中的那个等于取消（回到混排 200 部）。 #}
+  <div class="tagfilter srcfilter" id="srcfilter" role="group" aria-label="按来源筛选">
+    <span class="tf-label">来源</span>
+    {% for f in source_facets %}
+    <button type="button" class="tfchip sfchip" data-src="{{ f.source }}"
+            aria-pressed="false"
+            title="切到「{{ f.badge }}」通道自己的榜单（{{ f.n }} 部，按本通道排名）">{{ f.badge }}<span class="n">{{ f.n }}</span></button>
+    {% endfor %}
+  </div>
+  <div class="viewhint" id="viewhint" hidden>
+    <span id="viewhint-text"></span>
+    <button type="button" class="linkbtn" id="viewback">返回混排</button>
+  </div>
+  {% endif %}
+  {% if tag_facets %}
+  <div class="tagfilter" id="tagfilter" role="group" aria-label="按标签筛选">
+    <span class="tf-label">标签</span>
+    {% for f in tag_facets %}
+    <button type="button" class="tfchip" data-tag="{{ f.tag }}" aria-pressed="false"
+            {%- if f.tag | ja %} lang="ja"{% endif %}
+            title="只看带「{{ f.tag }}」的作品（可多选）">{{ f.tag }}<span class="n">{{ f.n }}</span></button>
+    {% endfor %}
+    <button type="button" class="tfmore" id="tfmore" hidden></button>
+    <button type="button" class="tfclear" id="tfclear" hidden>清除标签筛选</button>
+  </div>
+  {% endif %}
   <div class="batchbar">
     <label><input type="checkbox" id="selall"> 全选</label>
     <span class="bsep" aria-hidden="true"></span>
@@ -71,24 +90,14 @@
   </div>
   {% endif %}
 
-  {% if has_rec or not has_sub %}
-  <div id="panel-rec" class="panel active">
-  {% if has_rec %}
+  <div id="panel-items" class="panel active">
+  {% if items %}
     {% for it in items %}{{ card(it, mobile=False) }}{% endfor %}
-    <div class="empty filter-empty" hidden>没有匹配的作品——换个关键词，或清空筛选。</div>
+    <div class="empty filter-empty" hidden>没有匹配的作品——换个关键词/标签，或清空筛选。</div>
   {% else %}
     <div class="empty">本次没有符合条件的新作品（可能都被过滤/屏蔽，或推荐流已全部评分过）。</div>
   {% endif %}
   </div>
-  {% endif %}
-
-  {% if has_sub %}
-  <div id="panel-sub" class="panel{% if not has_rec %} active{% endif %}">
-    <h2 class="sub{% if has_rec %} sr-only{% endif %}">📬 订阅标签新作（{{ sub_items|length }}）</h2>
-    {% for it in sub_items %}{{ card(it, mobile=False, show_rank=False) }}{% endfor %}
-    <div class="empty filter-empty" hidden>没有匹配的作品——换个关键词，或清空筛选。</div>
-  </div>
-  {% endif %}
 
   {% if blocked_items %}
   <details>

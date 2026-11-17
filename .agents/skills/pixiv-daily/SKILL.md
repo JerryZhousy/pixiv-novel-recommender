@@ -58,8 +58,9 @@ Windows，Git Bash 或 cmd 均可）。
 
 ### 3. `python tune_boost.py` — 自动调权（可选）
 
-按"标签收藏率 vs 全局平均"生成高价值标签倍率，写入 `data/auto_boost.yaml`。
-倍率不超过下限（1.0）的标签不写入；config.yaml 手写的 `boost_tags` 对同名标签优先。
+按"标签收藏率 vs 全局平均"生成标签倍率，写入 `data/auto_boost.yaml`。
+倍率不超过下限（默认 1.0）的标签不写入；config.yaml 手写的 `boost_tags` 对同名标签优先。
+把 `auto_boost.min_factor` 调到 0.5~0.8 就会同时产出**降权**标签（<1 = 减分）。
 随时可重跑，不影响模型、不需要重新训练。
 
 ### 4. `python recommend.py` — 抓推荐流 → 打分 → 报告
@@ -67,9 +68,8 @@ Windows，Git Bash 或 cmd 均可）。
 - 默认本地服务器模式（`output.local_server: true`）：生成 `data/report.html` 后起
   反馈服务器并打开浏览器，**Ctrl+C 停止**；启动横幅里打印一次本机和局域网访问地址
   与登录密码（`output.password`，留空则自动生成于 `data/password`），手机同一 Wi-Fi
-  打开局域网地址、输入密码登录，或扫旁边打印的二维码（可选依赖 `qrcode`，未装则提示
-  安装；同一次启动还会生成 `data/report_qr.png` 并自动用系统图片查看器打开，依赖
-  `pillow`）即可远程打分。首次运行 Windows 防火墙弹窗请允许。
+  打开局域网地址、输入密码登录，或扫旁边打印的终端二维码（可选依赖 `qrcode`，
+  未装则提示安装）即可远程打分。首次运行 Windows 防火墙弹窗请允许。
 - 已评分过的作品自动去重，不会重复出现；被屏蔽标签命中的作品仍打分入库，只在
   报告底部折叠区可见。
 - 报告分档是**相对名次**不是概率：前 20%「强推」、前 50%「可看」、其余「略过」。

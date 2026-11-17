@@ -17,6 +17,12 @@
                             （写 data/blocked_tags.yaml，与 config 的 blocked_tags 合并生效）
   POST /api/sleep         → {"delay": 2} 让**跑服务器的这台电脑**进入睡眠（报告页
                             「🌙 睡眠」按钮用：躺床上打完分顺手关电脑）；delay 0–60 秒
+  GET  /api/sync/ping     → 存活/版本检查（**无需登录**，只回版本与快照时间，
+                            供安卓客户端在局域网里探测"电脑上线了没有"）
+  GET  /api/sync/snapshot → 离线客户端的报告快照（data/report.json），已过滤掉
+                            已经标注过的作品；鉴权同接口（Cookie / X-PNR-Password 头）
+  POST /api/sync/push     → {"ops": [{id, kind, ts, ...}]} 安卓客户端断网期间排队的
+                            打分/点击/🔖/屏蔽标签，联网后整批回传；op_id 幂等
   GET  /health            → 存活检查（无需登录）
 
 访问控制：页面和接口都要登录。密码取自 config.yaml 的 output.password；留空则首次
@@ -25,9 +31,16 @@
 登录流程的客户端，直接在请求体里带 "password"。
 
 output.listen 配置为 "lan" 时监听 0.0.0.0，手机/局域网设备可打开
-http://<电脑IP>:<端口>/m 远程打分（启动输出附扫码二维码，并生成 data/report_qr.png
-用系统图片查看器打开；可选依赖 qrcode/pillow）；"localhost" 则仅本机可访问。
+http://<电脑IP>:<端口>/m 远程打分（启动输出附终端扫码二维码，可选依赖 qrcode）；
+"localhost" 则仅本机可访问。
 访问地址与登录密码只在启动横幅里打印一次。
+
+页面注入：报告 HTML 是**静态文件**，刷新时浏览器只是重读那份文件。所以每次 GET 都会
+往页面里注入三样东西——window.BLOCKED_TAGS（当前屏蔽名单）、window.MARKS
+（{novel_id: verdict}，库里用户点过四档的作品）、window.LATER（已加入 pixiv 标记的
+作品 id）。不注入的话刷新一次所有"已标记"都会丢：打分卡片会复活成未标记（同一部作品
+被重复打分，严重度只升不降，等于往训练集里塞脏样本），🔖 也会变回未按下（而 pixiv
+上其实早就标好了）。
 
 用法：python server.py 常驻；或由 recommend.py 在生成报告后自动启动。
 """
@@ -45,7 +58,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from core import blocklist, db, pixiv_client, settings, sleep, web_client
+from core import blocklist, db, pixiv_client, report_json, settings, sleep, sync, web_client
 
 
 # 「稍后再看」走网页版 rpc_marker.php（官方唯一存活的小说标记写接口；
@@ -92,6 +105,28 @@ def _marker_novel(novel_id):
 # 请求体上限：接口的合法负载（批量打分/曝光的 id 列表）远小于此；
 # 不设上限时，局域网内任意设备发一个超大 Content-Length 就能把进程内存吃满
 MAX_BODY = 1_048_576
+
+# APK 分块下发的块大小（256 KB）：APK 十几 MB，整块读进内存没必要
+_APK_CHUNK = 262_144
+
+
+def _app_meta(app_dir=None):
+    """读 data/app/latest.json（`./gradlew exportApk` 写出），返回 (meta, apk_path)。
+
+    找不到 / 读不动 / 文件丢了都返回 (None, None)，由调用方回 404。
+    `file` 只取 basename：latest.json 是本地产物，但不该有任何机会
+    把 `../../data/pixiv.db` 之类的路径当 APK 下发出去。
+    """
+    app_dir = Path(app_dir or (settings.DATA_DIR / "app"))
+    try:
+        meta = json.loads((app_dir / "latest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    name = os.path.basename(str(meta.get("file") or ""))
+    if not name:
+        return None, None
+    apk = app_dir / name
+    return (meta, apk) if apk.is_file() else (None, None)
 
 
 # 撤销栈：打分前先快照 label/label_source，撤销时原样写回。
@@ -279,35 +314,74 @@ def qr_text(url):
     return buf.getvalue().replace("\xa0", " ")
 
 
-def qr_image(url):
-    """生成 PNG 二维码（黑码白底，存 data/report_qr.png，每次启动覆盖）。
+def _explicit_marks(db_path):
+    """库里"用户点过按钮"的作品 → {novel_id: verdict}，注入报告页恢复折叠状态。
 
-    返回路径；依赖缺失（qrcode/pillow）或写文件失败时返回 None——横幅只是辅助，
-    任何失败都不能影响服务器启动。
+    报告 HTML 是静态文件：刷新时浏览器只是重读那份文件，已标记的卡片以前只靠 DOM
+    记住，F5 之后全部复活成"未标记"，再点一次就是重复打分（严重度只升不降）。
+    库被占用（train.py 正在写）或还没建表时返回空字典——恢复状态是锦上添花，
+    不能因为一次锁冲突让页面打不开。
     """
     try:
-        import qrcode
-        path = settings.DATA_DIR / "report_qr.png"
-        qr = qrcode.QRCode(border=2, box_size=8)
-        qr.add_data(url)
-        qr.make()
-        qr.make_image(fill_color="black", back_color="white").save(str(path))
-        return path
+        conn = db.connect(db_path)
     except Exception:
-        return None
-
-
-def _open_file(path):
-    """用系统默认程序打开文件（Windows 下即关联的图片查看器）。成功返回 True。"""
+        return {}
     try:
-        if hasattr(os, "startfile"):  # Windows
-            os.startfile(str(path))
-            return True
-        import subprocess
-        opener = "open" if sys.platform == "darwin" else "xdg-open"
-        return subprocess.Popen([opener, str(path)]).wait() == 0
+        return db.explicit_marks(conn)
     except Exception:
-        return False
+        return {}
+    finally:
+        conn.close()
+
+
+def _later_ids(db_path):
+    """🔖 已加入 pixiv 标记的作品 id，注入报告页恢复按钮的按下态。
+
+    与 _explicit_marks 同理：页面是静态文件，按钮状态只活在 DOM 里，
+    刷新一次就没了——而 pixiv 上其实早就标好了。失败一律降级成空列表。
+    """
+    try:
+        conn = db.connect(db_path)
+    except Exception:
+        return []
+    try:
+        return db.marker_ids(conn)
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def _labeled_ids(db_path, novel_ids):
+    """这批作品里**已经有标签**的 id 集合（收藏/打分/老化转负都算）。
+
+    快照文件是 recommend.py 那一次运行的静态产物，之后在电脑网页上打过分、
+    收藏了、或者过窗转负的作品仍然留在文件里。原样发给手机，它们会再出现一遍
+    ——手机端于是"重复打分"。这里按库里的当前状态过一遍，快照只当内容源，
+    是否还算"待处理"以数据库为准。
+
+    库被占用（train.py 正在写）或还没建表时返回空集：宁可多发几部，
+    也不要因为一次锁冲突让客户端拿不到任何数据。
+    """
+    ids = [int(i) for i in novel_ids if i]
+    if not ids:
+        return set()
+    out = set()
+    try:
+        conn = db.connect(db_path)
+    except Exception:
+        return out
+    try:
+        for i in range(0, len(ids), 800):        # SQLite 变量数有上限，分批查
+            chunk = ids[i:i + 800]
+            q = ("SELECT novel_id FROM novels WHERE label IS NOT NULL "
+                 "AND novel_id IN (%s)" % ",".join("?" * len(chunk)))
+            out.update(r["novel_id"] for r in conn.execute(q, chunk))
+    except Exception:
+        return out
+    finally:
+        conn.close()
+    return out
 
 
 class _FeedbackServer(ThreadingHTTPServer):
@@ -331,7 +405,7 @@ class _FeedbackServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def make_server(port=None, db_path=None, report_path=None):
+def make_server(port=None, db_path=None, report_path=None, app_dir=None):
     cfg = settings.load_config()
     ocfg = cfg["output"]
     # 注意 port=0 是"让系统分配随机空闲端口"（冒烟测试用），不能被 `or` 当成未提供
@@ -341,6 +415,11 @@ def make_server(port=None, db_path=None, report_path=None):
     password = _load_password()
     report_path = Path(report_path) if report_path else (settings.DATA_DIR / "report.html")
     mobile_path = settings.mobile_report_path(report_path)
+    # 安卓离线客户端的数据源：与 report.html 同目录的 report.json（recommend.py 写出）
+    snapshot_path = report_json.path_for(report_path)
+    # 应用内更新：`./gradlew exportApk` 把 APK 和 latest.json 一起写到 data/app/
+    # （app_dir 可覆盖：冒烟测试用它指向临时目录，免得读到真实的构建产物）
+    app_dir = Path(app_dir) if app_dir else (settings.DATA_DIR / "app")
 
     class Handler(BaseHTTPRequestHandler):
         # HTTP/1.1 + 每条响应带 Content-Length：浏览器可复用 TCP 连接，响应体长度也
@@ -377,10 +456,16 @@ def make_server(port=None, db_path=None, report_path=None):
             return morsel.value if morsel else None
 
         def _authorized(self, body=None):
-            """浏览器走会话 Cookie；插件等直连客户端在请求体里带 password。"""
+            """浏览器走会话 Cookie；插件/安卓客户端在请求体或请求头里带密码。
+
+            安卓客户端没有 Cookie 会话（每次同步都可能是冷启动），
+            统一走 `X-PNR-Password` 头；插件沿用请求体带 password 的老办法。
+            """
             if _session_ok(self._cookie_session()):
                 return True
             supplied = str((body or {}).get("password") or "")
+            if not supplied:
+                supplied = (self.headers.get("X-PNR-Password") or "").strip()
             # 编码成 bytes 比较，兼容非 ASCII 密码（compare_digest 对 str 仅限 ASCII）
             return secrets.compare_digest(supplied.encode("utf-8"),
                                           password.encode("utf-8"))
@@ -389,6 +474,83 @@ def make_server(port=None, db_path=None, report_path=None):
             body = _login_page(next_path, error).encode("utf-8")
             self._headers(code, "text/html; charset=utf-8", length=len(body))
             self.wfile.write(body)
+
+        def _sync_ping(self):
+            """探测端点：只回版本/快照时间，不回任何作品内容，故不要求登录。
+
+            安卓客户端在局域网里挨个试候选地址时用它判断"这台电脑上线了没有"；
+            要求密码才能 ping 会让"地址填错"和"密码填错"变成同一个错误。
+            """
+            snap = report_json.load(snapshot_path) or {}
+            self._json({
+                "ok": True,
+                "app": "pixiv-novel-recommender",
+                "schema": report_json.SCHEMA_VERSION,
+                "generated_at": snap.get("generated_at"),
+                "revision": snap.get("revision"),
+                "items": len(snap.get("items") or []),
+                "auth": True,
+            })
+
+        def _sync_snapshot(self):
+            """把报告快照发给客户端，并过滤掉库里已经标注过的作品。
+
+            过滤口径是"库里有没有标签"，不是"快照里有没有"：快照是 recommend.py
+            那一刻的静态产物，之后在网页上打过分的作品还留在文件里。
+            """
+            snap = report_json.load(snapshot_path)
+            if snap is None:
+                self._json({"error": "还没有报告快照，请先在电脑上运行 python recommend.py"},
+                           404)
+                return
+            items = snap.get("items") or []
+            done = _labeled_ids(db_path, [it.get("novel_id") for it in items])
+            kept = [it for it in items if it.get("novel_id") not in done]
+            out = dict(snap)
+            out["items"] = kept
+            out["count"] = len(kept)
+            out["filtered"] = len(items) - len(kept)
+            self._json(out)
+
+        def _app_version(self):
+            """应用内更新：告诉客户端"电脑上有哪个版本的 APK"。
+
+            只回元数据（版本号 / 大小 / sha256），APK 本身走 /api/app/download。
+            客户端拿 versionCode 和自己的 BuildConfig.VERSION_CODE 比，大于才提示。
+            """
+            meta, apk = _app_meta(app_dir)
+            if meta is None:
+                self._json({"error": "电脑上还没有导出 APK，请先运行 ./gradlew exportApk"},
+                           404)
+                return
+            out = dict(meta)
+            out.update({
+                "ok": True,
+                "app": "pixiv-novel-recommender",
+                "size": apk.stat().st_size,
+                "download": "/api/app/download",
+            })
+            self._json(out)
+
+        def _app_download(self):
+            """下发 APK 本体（application/vnd.android.package-archive）。"""
+            meta, apk = _app_meta(app_dir)
+            if meta is None:
+                self._json({"error": "电脑上还没有导出 APK，请先运行 ./gradlew exportApk"},
+                           404)
+                return
+            size = apk.stat().st_size
+            self._headers(200, "application/vnd.android.package-archive", length=size)
+            try:
+                with apk.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(_APK_CHUNK)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except OSError:
+                # 客户端中途断开（切网/锁屏）：这条连接已经废了，别继续复用
+                self.close_connection = True
 
         def _read_body(self):
             """读请求体；超过 MAX_BODY 回 413 并断开（不读不排空超大 body）。
@@ -445,6 +607,28 @@ def make_server(port=None, db_path=None, report_path=None):
             if u.path == "/health":
                 self._json({"ok": True})
                 return
+            if u.path == "/api/sync/ping":
+                self._sync_ping()
+                return
+            if u.path == "/api/sync/snapshot":
+                if not self._authorized():
+                    self._json({"error": "未登录或密码错误"}, 403)
+                    return
+                self._sync_snapshot()
+                return
+            # 应用内更新：要密码——否则局域网里任何设备都能把 APK 拖走
+            if u.path == "/api/app/version":
+                if not self._authorized():
+                    self._json({"error": "未登录或密码错误"}, 403)
+                    return
+                self._app_version()
+                return
+            if u.path == "/api/app/download":
+                if not self._authorized():
+                    self._json({"error": "未登录或密码错误"}, 403)
+                    return
+                self._app_download()
+                return
             if u.path in ("/login", "/login/"):
                 self._login_page(query.get("next", ["/"])[0])
                 return
@@ -474,9 +658,17 @@ def make_server(port=None, db_path=None, report_path=None):
                 # 恰好出现 </script> 时提前闭合脚本上下文（页面级 XSS）
                 blocked_json = json.dumps(blocklist.load(),
                                           ensure_ascii=False).replace("</", "<\\/")
+                # 同时注入两类"按钮状态"：页面是静态文件，不注入的话刷新一次全丢。
+                #   MARKS → {novel_id: verdict}：已打分的卡片折叠回去
+                #   LATER → [novel_id]        ：已加入 pixiv 标记的 🔖 恢复按下态
+                # 值是整数 id + 固定四档字符串，不含外部数据，无需转义；紧凑分隔符省几十 KB。
+                marks_json = json.dumps(_explicit_marks(db_path), ensure_ascii=False,
+                                        separators=(",", ":"))
+                later_json = json.dumps(_later_ids(db_path), separators=(",", ":"))
                 html_text = html_text.replace(
                     "</head>",
-                    f"<script>window.BLOCKED_TAGS={blocked_json}</script></head>")
+                    f"<script>window.BLOCKED_TAGS={blocked_json};"
+                    f"window.MARKS={marks_json};window.LATER={later_json}</script></head>")
                 body = html_text.encode("utf-8")
                 self._headers(200, "text/html; charset=utf-8", length=len(body))
                 self.wfile.write(body)
@@ -527,6 +719,20 @@ def make_server(port=None, db_path=None, report_path=None):
             conn = None
             try:
                 conn = db.connect(db_path)
+                if u.path == "/api/sync/push":
+                    # 安卓客户端断网期间排队的行为（打分/点击/🔖/屏蔽标签）整批回传。
+                    # 每条 op 带客户端生成的 id，重发不会重复生效（见 core/sync.py）。
+                    ops = body.get("ops")
+                    if not isinstance(ops, list):
+                        self._json({"error": "ops 必须是数组"}, 400)
+                        return
+                    results = sync.apply_ops(conn, ops, read_later=_marker_novel)
+                    ok = sum(1 for r in results if r.get("ok"))
+                    if ops:
+                        print(f"[同步] 收到 {len(ops)} 条离线操作，成功 {ok} 条")
+                    self._json({"ok": True, "received": len(ops), "applied": ok,
+                                "results": results})
+                    return
                 if u.path == "/api/feedback":
                     nid = int(body.get("novel_id") or 0)
                     verdict = body.get("verdict")
@@ -585,6 +791,9 @@ def make_server(port=None, db_path=None, report_path=None):
                         self._json({"error": "pixiv 返回错误："
                                              + str(err.get("message") or err)}, 502)
                         return
+                    # 记一笔本地状态：pixiv 上标好了，但报告页刷新时拿不到这个事实，
+                    # 🔖 按钮会变回未按下（下次 GET 页面注入 window.LATER 恢复）
+                    db.record_marker(conn, nid)
                     self._json({"ok": True})
                 else:
                     self._json({"error": "not found"}, 404)
@@ -623,14 +832,6 @@ def start_server(port=None, db_path=None, report_path=None):
             print(qr.rstrip("\n"))
         else:
             print("[反馈服务器]   提示：pip install qrcode 后，这里会显示手机扫码用的二维码")
-        img = qr_image(murl)
-        if img:
-            if _open_file(img):
-                print(f"[反馈服务器]   二维码图片：{img}（已用系统图片查看器打开）")
-            else:
-                print(f"[反馈服务器]   二维码图片：{img}（自动打开失败，请手动查看）")
-        elif qr:  # qrcode 可用但图片生成失败，多半缺 pillow
-            print("[反馈服务器]   提示：pip install pillow 后，启动时还会生成并打开图片二维码")
     return httpd
 
 

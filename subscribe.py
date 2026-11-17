@@ -160,7 +160,7 @@ def crawl_new(conn, client, cfg, tags, run_id=None):
 
 
 def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
-                           window_days=None, min_text_length=0):
+                           window_days=None, min_text_length=0, record=True):
     """给订阅候选打分，返回按分数降序、过滤屏蔽后的展示项。
 
     候选 = 窗口内（window_days 天前至今首次入库）且 label=NULL（你还没处理）的
@@ -169,8 +169,13 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
       - **展示过但一直没处理的**（有评分）按分数补位：报告不会只剩新抓的一两条，
         积压的候选仍然可见、可以继续处理
     window_days 限定"订阅新作"的时间范围（与抓取窗口一致），避免陈年旧作一直占位。
-    max_items 限制展示数量（None/0 不限）；只有真正进入报告、且此前未记分的作品
-    才记分（=已曝光），被截断的留待下次。
+    max_items 限制展示数量（None/0 不限）。
+
+    record：是否在这里直接记分。默认 True（订阅作品自成一块展示时，返回的
+    items 就是最终展示集合）。recommend.main 现在把订阅候选并进所有来源的大池子
+    再按分数截断 top_n，这里返回的几百部里可能只有几部真进报告——那种情况要传
+    record=False，由调用方只给**最终展示**的作品记分。否则被截掉的作品会被当成
+    "已展示"，下一轮排到队尾，永远轮不到（历史上订阅候选就是这样静默消失的）。
 
     min_text_length：展示侧字数兜底（与入库过滤同口径，只卡单篇、系列豁免）——
     入库过滤只挡新数据，规则上线前抓到的短篇仍躺在库里，这里再挡一次。
@@ -178,7 +183,7 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
     import json
 
     from core import features
-    from recommend import to_item, apply_boost, tier_for
+    from recommend import to_item, apply_boost, split_boost_tags, tier_for
 
     boost_map = boost_map or {}
 
@@ -215,8 +220,11 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
             db.record_score(conn, rec["novel_id"], score, matched)
             continue
         item = to_item(rec, score, matched)
-        item["boost_tags"] = matched_boost
-        item["boosted"] = bool(matched_boost)
+        up, down = split_boost_tags(boost_map, matched_boost)
+        item["boost_tags"] = up
+        item["penalty_tags"] = down
+        item["boosted"] = bool(up)
+        item["penalized"] = bool(down)
         item["scored"] = bool(rec.get("scored"))   # 内部标记：排序与记分判定用
         items.append(item)
         pairs.append((item, rec))
@@ -229,9 +237,11 @@ def score_and_render_items(conn, model, blocked_tags, boost_map, max_items=None,
         items = items[:int(max_items)]
     # 只有真正进入报告、且此前没记分的作品才记分（= 已曝光）：被 max_items 截掉的
     # 这次不记分，否则它们会被永久"消费"掉、再也看不到（历史上就是这样消失的）
-    for it in items:
-        if not it.pop("scored", False):
-            db.record_score(conn, it["novel_id"], it["score"], it["blocked_by"])
+    if record:
+        for it in items:
+            if not it.get("scored"):
+                db.record_score(conn, it["novel_id"], it["score"], it["blocked_by"])
+            it.pop("scored", None)
     conn.commit()
 
     # 分档按**实际展示的这批**算（items 已截到 max_items），与 recommend.py 保持一致

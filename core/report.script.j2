@@ -2,17 +2,30 @@
 // 通过 jinja include 引入到各自的 <script> 标签内。本文件是 jinja 模板，
 // JS 代码里不能出现 jinja 定界符序列（双花括号等），否则渲染时会解析出错。
 //
-// 页面需提供：#selall（全选框，可省略）、#selcount（已选计数）、#filter（筛选框，
-// 可省略）、#toast/#toast-msg/#toast-undo（提示条）、.card/.selbox/[data-v]/
-// [data-later]/[data-more]/[data-undo]。#tagmodal 供标签屏蔽弹窗使用。
+// 页面需提供：#selall（全选框，可省略）、#selcount（已选计数）、#filter（关键词
+// 筛选框，可省略）、#tagfilter（标签筛选栏，可省略）、#toast/#toast-msg/#toast-undo
+// （提示条）、.card/.selbox/[data-v]/[data-later]/[data-more]/[data-undo]。
+// #tagmodal 供标签屏蔽弹窗使用。
+//
+// window.BLOCKED_TAGS（屏蔽名单）、window.MARKS（已打分的作品 → 档位）、
+// window.LATER（已加入 pixiv 标记的作品）由 server.py 在 GET 页面时注入——
+// 页面是静态文件，不注入的话刷新一次所有按钮状态都会丢。file:// 打开时三者都缺失，
+// 各功能各自降级（那种打开方式本来就发不出请求，也标不了记）。
 //
 // 卡片是服务端渲染好的静态 HTML，交互全部走**事件委托**：350 张卡不用挂 350×N 个
 // 监听器，筛选/展开/打分也不会因为 DOM 变化而丢失绑定。
 
 /* ================= 基础工具 ================= */
 
+// 标签筛选栏当前选中的标签（多选=「或」：任一命中就显示）
+var activeTags = [];
+
+// 来源筛选栏当前选中的来源（单选，'' = 不限）：label_source 取值，如 peer_recent
+var activeSource = '';
+
 function activePanel() {
-  return document.querySelector('.panel.active') || document.body;
+  return document.getElementById('panel-items')
+    || document.querySelector('.panel.active') || document.body;
 }
 
 function kindLabel(kind) {
@@ -20,11 +33,19 @@ function kindLabel(kind) {
     : (kind === 'dislike' ? '不喜欢' : '不感兴趣'));
 }
 
-// 可见卡片（筛选隐藏的不算）：批量选择、全选、键盘导航都只看可见的
+// 可见卡片（筛选隐藏的不算）：批量选择、全选、键盘导航都只看可见的。
+// 来源视图里 DOM 顺序仍是混排顺序，实际显示顺序靠 flex order——键盘 J/K 必须
+// 跟着**看到的**顺序走，所以这里按 data-srank 重排一次。
 function visibleCards() {
-  return Array.prototype.filter.call(
+  var cards = Array.prototype.filter.call(
     activePanel().querySelectorAll('.card'),
     function (c) { return !c.hidden; });
+  if (activeSource) {
+    cards.sort(function (a, b) {
+      return (+a.dataset.srank || 1e9) - (+b.dataset.srank || 1e9);
+    });
+  }
+  return cards;
 }
 
 function visibleBoxes() {
@@ -143,31 +164,9 @@ if (sleepBtn) {
   }
 }
 
-/* ================= 面板切换 ================= */
+/* ================= 选择与批量打分 ================= */
 
 var selAll = document.getElementById('selall');
-
-document.querySelectorAll('.tab').forEach(function (t) {
-  t.addEventListener('click', function () { switchPanel(t.dataset.panel); });
-});
-
-function switchPanel(name) {
-  clearKb();                                  // 面板换了，键盘位置作废
-  document.querySelectorAll('.panel').forEach(function (p) {
-    p.classList.toggle('active', p.id === 'panel-' + name);
-  });
-  document.querySelectorAll('.tab').forEach(function (t) {
-    var on = t.dataset.panel === name;
-    t.classList.toggle('active', on);
-    t.setAttribute('aria-selected', String(on));
-  });
-  // 筛选条件是"当前面板"的，切面板后按同一个词重算
-  applyFilter(currentFilter());
-  syncSelAll();
-  updateSelCount();
-}
-
-/* ================= 选择与批量打分 ================= */
 
 if (selAll) {
   selAll.addEventListener('change', function () {
@@ -234,6 +233,24 @@ function sendBatch(kind) {
     });
 }
 
+/* ================= 已标记状态的持久化 ================= */
+// 报告 HTML 是**静态产物**：刷新时浏览器只是重读那份文件，卡片又变回未标记。
+// 以前折叠状态只活在 DOM 里，F5 一下一百多部已打分的作品全部"复活"，再点一次
+// 就是重复打分（严重度只升不降，等于往训练集里塞脏样本）。
+// 真相在库里：server.py 每次 GET 页面时按库里的当前状态注入 window.MARKS
+// （{novel_id: verdict}），页面加载后据此折叠。
+// 直接双击 report.html（file://）时没有 window.MARKS——那种打开方式本来就发不出
+// 打分请求（fetch 连不上服务器），也不存在"丢了标记"的问题。
+
+function restoreMarks() {
+  var marks = window.MARKS;
+  if (!marks || typeof marks !== 'object') { return; }
+  Array.prototype.forEach.call(document.querySelectorAll('.card'), function (c) {
+    var v = c.dataset.id ? marks[c.dataset.id] : null;
+    if (v) { markDone(c, v, '', true); }
+  });
+}
+
 /* ================= 单卡打分 / 折叠 / 撤销 ================= */
 
 // 四档互斥：卡片折叠成一行并显示"已标记 X"，6 秒内可撤销。
@@ -259,10 +276,17 @@ function sendFb(btn) {
     });
 }
 
-function markDone(card, v, token) {
+function markDone(card, v, token, restored) {
   card.dataset.done = v;
   card.dataset.undoToken = token || '';
   card.classList.add('done');
+  // 刷新恢复的标记没有撤销窗口（撤销靠内存里的快照，重启服务器就没了）：
+  // 按钮改成「重新标记」——点它只展开卡片让你重选一档，不改库里的状态
+  var undoBtn = card.querySelector('[data-undo]');
+  if (undoBtn) {
+    undoBtn.hidden = false;
+    undoBtn.textContent = restored ? '重新标记' : '撤销';
+  }
   card.querySelectorAll('[data-v]').forEach(function (b) {
     b.setAttribute('aria-pressed', String(b.dataset.v === v));
   });
@@ -275,6 +299,11 @@ function restoreCard(card) {
   card.classList.remove('done');
   delete card.dataset.done;
   delete card.dataset.undoToken;
+  var undoBtn = card.querySelector('[data-undo]');
+  if (undoBtn) {
+    undoBtn.hidden = false;
+    undoBtn.textContent = '撤销';
+  }
   card.querySelectorAll('[data-v]').forEach(function (b) {
     b.setAttribute('aria-pressed', 'false');
   });
@@ -283,7 +312,14 @@ function restoreCard(card) {
 
 function undoCard(card) {
   var token = card.dataset.undoToken;
-  if (!token) { restoreCard(card); return; }
+  if (!token) {
+    // 刷新恢复的标记：撤销窗口早过了，库里也改不回来（严重度只升不降）。
+    // 以前这里静默展开、库里状态却没变——看着像撤销成功，其实只是骗自己。
+    // 现在只展开卡片让你重新选一档，并说清楚没撤销。
+    restoreCard(card);
+    toast('已展开，可重新标记（刷新恢复的标记不能撤销）');
+    return;
+  }
   postJSON('/api/undo', { token: token })
     .then(function () { restoreCard(card); toast('已撤销'); })
     .catch(function (e) { toast('撤销失败：' + e.message); });
@@ -320,6 +356,18 @@ function sendLater(btn) {
     });
 }
 
+// 刷新后恢复 🔖 的按下态：pixiv 上的标记一直都在，但按钮状态只活在 DOM 里。
+// window.LATER 由 server.py 注入（本地 markers 表，成功标记过才记），缺失时什么都不做。
+function restoreLater() {
+  var ids = window.LATER;
+  if (!ids || !ids.length) { return; }
+  var on = {};
+  ids.forEach(function (i) { on[String(i)] = 1; });
+  document.querySelectorAll('[data-later]').forEach(function (b) {
+    if (on[b.dataset.id]) { b.setAttribute('aria-pressed', 'true'); }
+  });
+}
+
 /* ================= 标签展开 ================= */
 
 function toggleTags(card, btn) {
@@ -354,12 +402,72 @@ document.addEventListener('click', function (e) {
   if (later) { sendLater(later); }
 });
 
-/* ================= 筛选 ================= */
+/* ================= 筛选（关键词 + 标签） ================= */
+// 关键词和标签是**与**关系：先按关键词收窄，再按标签收窄。两个条件都为空时显示全部。
 
 var filterInput = document.getElementById('filter');
 
 function currentFilter() {
   return filterInput ? filterInput.value.trim().toLowerCase() : '';
+}
+
+// 卡片的内容标签存在 data-tags 里（服务端用 tojson 序列化）。解析一次后缓存在
+// DOM 节点上：每次敲键都要过 300+ 张卡，重复 JSON.parse 是纯浪费。
+function cardTags(c) {
+  if (!c.__tags) {
+    try {
+      c.__tags = JSON.parse(c.dataset.tags || '[]');
+    } catch (e) {
+      c.__tags = [];                          // 数据坏了不该让整个筛选失效
+    }
+  }
+  return c.__tags;
+}
+
+// 多选标签取「或」：选「奇幻」+「战斗」= 两类都要看。取「与」的话选到第三个标签
+// 通常就一部都不剩了，反而没法用。
+function matchTags(c) {
+  if (!activeTags.length) { return true; }
+  var ts = cardTags(c);
+  for (var i = 0; i < activeTags.length; i++) {
+    if (ts.indexOf(activeTags[i]) >= 0) { return true; }
+  }
+  return false;
+}
+
+// 来源是单选的：一部作品只属于一个通道，多选等于"看所有"（没意义）。
+// 空字符串 = 混排视图（默认，200 部按分数排）。
+function matchSource(c) {
+  return !activeSource || c.dataset.source === activeSource;
+}
+
+// 当前视图里这张卡该不该出现：
+//   混排视图 → 只要不是「来源视图专用卡」（data-extra）
+//   来源视图 → 属于该来源，且在该来源的 top N 里（有 data-srank）
+function inView(c) {
+  if (!activeSource) { return c.dataset.extra !== '1'; }
+  return c.dataset.source === activeSource && !!c.dataset.srank;
+}
+
+var TIER_CLASS = { '强推': 't3', '可看': 't2', '略过': 't1' };
+
+// 名次和档位在两种视图里含义不同，切视图时要一起换：
+// 混排第 180 名在同好通道里可能是第 3 名，沿用混排档位会让「同好榜第 3」顶着「略过」。
+function applyCardLabels(c) {
+  var rankEl = c.querySelector('.rank');
+  var num = activeSource ? (c.dataset.srank || '') : (c.dataset.rank || '');
+  if (rankEl) { rankEl.textContent = num; }
+  var tierEl = c.querySelector('.tier');
+  if (tierEl) {
+    var txt = activeSource ? (c.dataset.stier || '') : (c.dataset.tier || '');
+    if (txt) {
+      tierEl.textContent = txt;
+      tierEl.className = 'tier ' + (TIER_CLASS[txt] || 't1');
+    }
+  }
+  // 排序靠 flex order：DOM 顺序不变，只改绘制顺序，切视图时不必搬 350 个节点
+  var ord = num || '0';
+  if (c.style.order !== ord) { c.style.order = ord; }
 }
 
 function applyFilter(q) {
@@ -368,37 +476,208 @@ function applyFilter(q) {
   if (!cards.length) { return; }
   var shown = 0;
   Array.prototype.forEach.call(cards, function (c) {
-    var hit = !q || (c.textContent || '').toLowerCase().indexOf(q) >= 0;
+    var hit = inView(c) && matchTags(c)
+      && (!q || (c.textContent || '').toLowerCase().indexOf(q) >= 0);
     c.hidden = !hit;
+    applyCardLabels(c);
     if (hit) { shown++; }
   });
   // 一条都没匹配上时给一句提示——否则整屏空白，看着像页面坏了
   var empty = panel.querySelector('.filter-empty');
   if (empty) { empty.hidden = shown > 0; }
+  syncSrcChips();
+  syncTagChips();
+  syncViewHint();
   updateProgress();
   updateSelCount();
 }
 
+/* ================= 来源筛选栏 ================= */
+
+var srcBar = document.getElementById('srcfilter');
+var viewHint = document.getElementById('viewhint');
+var viewHintText = document.getElementById('viewhint-text');
+var viewBack = document.getElementById('viewback');
+
+// 来源 chip 上的数字只随关键词变，不随标签变：标签筛选是"多选或"，把它叠进
+// 来源计数会让人以为"同好收藏只剩 2 部"，其实只是当前标签组合下剩 2 部。
+// 计数只数该来源**榜单里**的卡（data-srank），不含混排里超出 top N 的那些——
+// chip 上的数字就是点进去能看到的条数，两处必须一致。
+function syncSrcChips() {
+  if (!srcBar) { return; }
+  var q = currentFilter();
+  var counts = {};
+  Array.prototype.forEach.call(activePanel().querySelectorAll('.card'), function (c) {
+    if (!c.dataset.srank) { return; }
+    if (q && (c.textContent || '').toLowerCase().indexOf(q) < 0) { return; }
+    var s = c.dataset.source || '';
+    counts[s] = (counts[s] || 0) + 1;
+  });
+  srcBar.querySelectorAll('.sfchip').forEach(function (b) {
+    var on = b.dataset.src === activeSource;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+    var num = b.querySelector('.n');
+    if (num) { num.textContent = counts[b.dataset.src] || 0; }
+  });
+}
+
+// 来源视图里明确告诉用户"现在看的不是混排"——否则名次从 1 重新数、卡片只剩几十部，
+// 会以为报告坏了或者筛掉了东西。点「返回混排」或再点一次同一个 chip 都能回去。
+function syncViewHint() {
+  if (!viewHint) { return; }
+  if (!activeSource) { viewHint.hidden = true; return; }
+  var chip = srcBar && srcBar.querySelector('.sfchip.on');
+  var name = chip ? chip.textContent.replace(/\d+$/, '') : activeSource;
+  var total = 0;
+  Array.prototype.forEach.call(activePanel().querySelectorAll('.card'), function (c) {
+    if (c.dataset.source === activeSource && c.dataset.srank) { total++; }
+  });
+  var visible = 0;
+  Array.prototype.forEach.call(activePanel().querySelectorAll('.card'), function (c) {
+    if (!c.hidden) { visible++; }
+  });
+  viewHintText.textContent = '正在看「' + name + '」自己的榜单：共 ' + total
+    + ' 部，名次与档位按本通道重算'
+    + (visible !== total ? '（当前筛选后 ' + visible + ' 部）' : '');
+  viewHint.hidden = false;
+}
+
+function setSource(src) {
+  activeSource = (src === activeSource) ? '' : src;
+  // 手机版平时隐藏名次省宽度；来源视图里名次要露出来（"本通道第几名"就是它的意义）
+  document.body.classList.toggle('srcview', !!activeSource);
+  clearKb();                                      // 可见集合变了，键盘位置作废
+  applyFilter(currentFilter());
+}
+
+if (srcBar) {
+  srcBar.addEventListener('click', function (e) {
+    if (!e.target.closest) { return; }
+    var chip = e.target.closest('.sfchip');
+    if (!chip) { return; }
+    setSource(chip.dataset.src);                  // 再点一次取消，回到混排
+  });
+}
+
+if (viewBack) {
+  viewBack.addEventListener('click', function () { setSource(''); });
+}
+
+/* ================= 标签筛选栏 ================= */
+
+var tagBar = document.getElementById('tagfilter');
+var tfClear = document.getElementById('tfclear');
+var tfMore = document.getElementById('tfmore');
+
+// 折叠时显示几个标签：50 部作品能挂出 40+ 个标签，全铺开在手机上要占满一屏，
+// 得先划过一大堆筛选条件才看得到第一部作品。超出的收进「展开全部标签」。
+function tagCollapseLimit() {
+  var narrow = window.matchMedia
+    ? window.matchMedia('(max-width:560px)').matches
+    : window.innerWidth <= 560;
+  return narrow ? 10 : 20;
+}
+
+function applyTagCollapse() {
+  if (!tagBar) { return; }
+  var chips = Array.prototype.slice.call(tagBar.querySelectorAll('.tfchip'));
+  var expanded = tagBar.classList.contains('expanded');
+  var limit = tagCollapseLimit();
+  var hidden = 0;
+  chips.forEach(function (b, i) {
+    // 选中的标签永远露在外面：折叠后把它藏起来，就没法再点一次取消选择了
+    var hide = !expanded && i >= limit && activeTags.indexOf(b.dataset.tag) < 0;
+    b.hidden = hide;
+    if (hide) { hidden++; }
+  });
+  if (tfMore) {
+    tfMore.hidden = hidden === 0 && !expanded;
+    tfMore.textContent = expanded ? '收起标签'
+      : '展开全部标签（还有 ' + hidden + ' 个）';
+  }
+}
+
+// 每个标签后面的数字跟着筛选条件实时变：显示"当前条件下还有几部带这个标签"，
+// 为 0 的标签变灰不可点——否则你会一直点一个永远筛不出东西的标签。
+function syncTagChips() {
+  if (!tagBar) { return; }
+  var q = currentFilter();
+  var counts = {};
+  Array.prototype.forEach.call(activePanel().querySelectorAll('.card'), function (c) {
+    if (!inView(c)) { return; }            // 来源视图专用卡不算进当前视图的标签计数
+    if (q && (c.textContent || '').toLowerCase().indexOf(q) < 0) { return; }
+    cardTags(c).forEach(function (t) { counts[t] = (counts[t] || 0) + 1; });
+  });
+  tagBar.querySelectorAll('.tfchip').forEach(function (b) {
+    var on = activeTags.indexOf(b.dataset.tag) >= 0;
+    var n = counts[b.dataset.tag] || 0;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+    // 已选中的标签即使当前 0 匹配也保持可点，否则没法取消选择
+    b.classList.toggle('none', n === 0 && !on);
+    var num = b.querySelector('.n');
+    if (num) { num.textContent = n; }
+  });
+  if (tfClear) { tfClear.hidden = activeTags.length === 0; }
+  applyTagCollapse();
+}
+
+if (tagBar) {
+  tagBar.addEventListener('click', function (e) {
+    if (!e.target.closest) { return; }
+    if (tfMore && e.target.closest('#tfmore')) {
+      tagBar.classList.toggle('expanded');
+      applyTagCollapse();
+      return;
+    }
+    var chip = e.target.closest('.tfchip');
+    if (chip) {
+      var t = chip.dataset.tag;
+      var i = activeTags.indexOf(t);
+      if (i >= 0) { activeTags.splice(i, 1); } else { activeTags.push(t); }
+      clearKb();                              // 可见集合变了，键盘位置作废
+      applyFilter(currentFilter());
+      return;
+    }
+    if (tfClear && e.target.closest('#tfclear')) {
+      activeTags = [];
+      clearKb();
+      applyFilter(currentFilter());
+    }
+  });
+}
+
 // 右上角那一格两种信息按需切换：有筛选时是"匹配几部"，没筛选时是"这批处理到哪了"。
 // 后者是队列式界面的关键反馈——折叠的卡片会让页面变短，但你还想知道剩多少。
+// 分母是**当前视图**的卡数：来源视图里不该出现"匹配 50 / 349"，那是 DOM 里所有卡
+// （含混排 200 部），不是你能看到的范围。
 function updateProgress() {
   var el = document.getElementById('fcount');
   if (!el) { return; }
   var panel = activePanel();
   var cards = panel.querySelectorAll('.card');
   if (!cards.length) { el.textContent = ''; return; }
-  if (currentFilter()) {
+  var total = 0;
+  Array.prototype.forEach.call(cards, function (c) { if (inView(c)) { total++; } });
+  if (currentFilter() || activeTags.length || activeSource) {
     var shown = 0;
     Array.prototype.forEach.call(cards, function (c) { if (!c.hidden) { shown++; } });
-    el.textContent = '匹配 ' + shown + ' / ' + cards.length;
+    el.textContent = '匹配 ' + shown + ' / ' + total;
     return;
   }
-  el.textContent = '已处理 ' + panel.querySelectorAll('.card.done').length
-    + ' / ' + cards.length;
+  var done = 0;
+  Array.prototype.forEach.call(cards, function (c) {
+    if (inView(c) && c.classList.contains('done')) { done++; }
+  });
+  el.textContent = '已处理 ' + done + ' / ' + total;
 }
 
 if (filterInput) {
-  filterInput.addEventListener('input', function () { applyFilter(currentFilter()); });
+  filterInput.addEventListener('input', function () {
+    clearKb();
+    applyFilter(currentFilter());
+  });
 }
 
 /* ================= 键盘 ================= */
@@ -629,3 +908,6 @@ function applyTagBlock() {
 syncSelAll();
 updateSelCount();
 updateProgress();
+applyTagCollapse();   // 标签栏默认折叠，先按屏宽决定露出几个
+restoreMarks();       // 刷新后恢复已标记（服务端按库里的状态注入）
+restoreLater();       // 刷新后恢复 🔖 的按下态

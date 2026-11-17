@@ -20,7 +20,7 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 | `core/settings.py` | 配置默认值 + 路径 | 新配置键必须加进 `DEFAULTS`（用户 yaml 缺键时靠它补齐） |
 | `core/db.py` | SQLite + **全部标签语义** | upsert/反馈/权重/老化的粘性规则都在这，改动要过测试 |
 | `core/features.py` | 特征管道、拼串标签拆分（/ 与 #）、两塔 scorer | 评分特征已**移除发布距今**（防时间混淆），不要加回来 |
-| `core/langfilter.py` | 抓取准入过滤：中文语言（平假名占比判定）+ 单篇最低字数（collect.min_text_length，默认 1000） | 只用于抓取通道，**收藏永不过滤**；**系列作品豁免字数过滤**（`features.is_series_novel`，series 带 id/title 即算系列）；标题/简介判不准时不看标签（会误杀中文作品）；字数未知（缺失/0）不误杀 |
+| `core/langfilter.py` | 抓取准入过滤：中文语言（标题假名规则 + 平假名占比）+ 单篇最低字数（collect.min_text_length，默认 1000） | 只用于抓取通道，**收藏永不过滤**；**系列作品豁免字数过滤**（`features.is_series_novel`，series 带 id/title 即算系列）；标题/简介判不准时不看标签，唯一例外是中文语种标记（`中文`/`中国語`/`Chinese`）——它只在"已判日文"之后翻案；字数未知（缺失/0）不误杀；规则收紧后靠 `db` 迁移 v9 清历史残留 |
 | `core/blocklist.py` | 报告页「🏷」点选的补充屏蔽标签（data/blocked_tags.yaml） | 与 config.blocked_tags 在 `recommend.resolve_blocked_tags` 合并 |
 | `core/pixiv_client.py` | App API 封装、限速、分页迭代器 | 三个通道的翻页方式不同（next_url/游标/停滞兜底） |
 | `core/web_client.py` | 网页 ajax（PHPSESSID 阅读历史） | 解析尽量宽容，历史格式未公开 |
@@ -89,9 +89,12 @@ description: 在 Pixiv 小说推荐器仓库里做开发时的必守规则与操
 ## 配方：改报告/接口
 
 - 模板由 `recommend.render_report` 用 jinja2 渲染，`autoescape=True` 别关；
-- 报告分「推荐」「订阅标签」两个可切换面板（`#panel-rec`/`#panel-sub`，靠 `.tab`
-  切换）；批量选择/全选只作用于当前 `.panel.active`（`report.script.j2` 的
-  `activePanel()`），新增面板时沿用这套约定，否则会误选到隐藏面板里的作品；
+- 报告只有**一个**列表（`#panel-items`）：所有来源的作品由 `recommend.merge_items`
+  并起来、按分数混排，来源靠卡片徽标区分，不再有可切换面板。批量选择/全选只看
+  当前可见的卡片（`report.script.j2` 的 `activePanel()` / `visibleBoxes()`）；
+- 卡片上的 `data-tags`（内容标签 JSON）是标签筛选栏的数据源：`tojson` 输出、
+  属性用**单引号**包，改 `_card.j2` 时别换成双引号或手拼字符串（标签里可能有引号）。
+  标签筛选栏的候选由 `recommend.tag_facets` 聚合（出现 ≥2 次、按次数取前 48）；
 - 报告页打分靠会话 Cookie 鉴权（浏览器在 `/api/login` 输密码后服务器下发
   `pnr_session`），页面脚本不再需要注入 token；插件等直连客户端在请求体里带
   `password`。新 POST 端点记得走 `_authorized`（内部已同时支持 Cookie 和 password）；

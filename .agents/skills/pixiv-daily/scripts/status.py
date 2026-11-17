@@ -89,9 +89,21 @@ def main():
             for k in ("temporal_auc", "quality_auc", "taste_auc", "blend_auc", "taste_gain"):
                 if meta.get(k) is not None:
                     parts.append(f"{k}={meta[k]:.3f}")
+            if meta.get("taste_weight") is not None:
+                parts.append(f"taste_weight={meta['taste_weight']:.2f}")
+            if meta.get("logit_cap") is not None:
+                cap = meta["logit_cap"]
+                parts.append(f"logit_cap={'off' if not cap else f'{cap:.2f}'}")
             if meta.get("trained_at"):
                 parts.append(f"trained_at={meta['trained_at']}")
             print("[模型] " + " ｜ ".join(parts))
+            # 顶部指标：这才是"报告前几名对不对口"的直接度量，AUC 回答不了
+            tk = meta.get("topk_pool") or meta.get("topk")
+            if tk and tk.get("neg_rate_at_k") is not None:
+                print(f"[模型] top-10 负样本率 {tk['neg_rate_at_k']:.0%}"
+                      f"（同子集基线 {tk['base_neg_rate']:.0%}）"
+                      f"｜ P@10 {tk['p_at_k']:.0%} ｜ NDCG@10 {tk['ndcg_at_k']:.3f}"
+                      f"  ← 越低越好，与基线持平说明头部等于随机")
         except Exception as e:
             print(f"[模型] meta 读取失败（sklearn 版本不匹配？重新 train.py 可修复）：{e}")
 

@@ -1,6 +1,7 @@
 """本地冒烟测试：不访问 Pixiv API，用合成数据验证 db → train → recommend 全流程，
 重点验证标签屏蔽与去重。运行：python tests_smoke.py
 """
+import hashlib
 import json
 import random
 import shutil
@@ -8,7 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from core import db, settings
+from core import db, report_json, settings
 
 PASS_MARK = "✅"
 
@@ -91,6 +92,29 @@ def main():
         assert meta["baseline_auc"] is not None, "元数据基线未执行"
         print(f"{PASS_MARK} 训练完成：随机CV AUC={meta['cv_auc']:.3f} ｜ "
               f"时间切分 AUC={meta['temporal_auc']:.3f} ｜ 元数据基线={meta['baseline_auc']:.3f}")
+
+        # 顶部指标（"前几名对不对口"的直接度量）必须被算出来并写进 meta
+        assert meta.get("topk") is not None, "顶部指标未写入 meta"
+        assert meta["topk"].get("neg_rate_at_k") is not None, "top-k 负样本率未计算"
+        if meta.get("model") == "two_tower":
+            assert meta.get("logit_cap") == float(cfg["train"]["two_tower"]["logit_cap"]), \
+                f"meta 未记录 logit_cap: {meta.get('logit_cap')}"
+        print(f"{PASS_MARK} 顶部指标：top-10 负样本率 "
+              f"{meta['topk']['neg_rate_at_k']:.0%}（基线 {meta['topk']['base_neg_rate']:.0%}）"
+              f" ｜ logit_cap={meta.get('logit_cap')}")
+
+        # 截断语义：cap>0 时两塔 logit 都被压到上限以内；cap=0 时不截断
+        import numpy as np
+        _lq, _lt = np.array([5.0, -1.0]), np.array([6.0, 0.5])
+        capped = train._combine_logits(_lq, _lt, 1.0, 1.0, 0.0, logit_cap=2.0)
+        assert np.allclose(capped, np.array([4.0, -0.5])), f"截断计算错误: {capped}"
+        assert np.allclose(train._combine_logits(_lq, _lt, 1.0, 1.0, 0.0, logit_cap=0.0),
+                           np.array([11.0, -0.5])), "cap=0 应等价于不截断"
+        # top_k_neg_rate：正样本排在前 = 0，负样本排在前 = 1
+        _y = np.array([1, 1, 0, 0])
+        assert train.top_k_neg_rate(_y, np.array([.9, .8, .7, .1]), 2) == 0.0
+        assert train.top_k_neg_rate(_y, np.array([.1, .2, .7, .9]), 2) == 1.0
+        print(f"{PASS_MARK} 顶部指标与 logit 截断语义正确")
 
         # train 输出前几名 → 订阅源文件
         tt = json.loads((tmp / "train_top_tags.json").read_text(encoding="utf-8"))
@@ -750,6 +774,31 @@ def main():
             conn, _NoCallClient(), [{"novel_id": 55520, "is_series": True,
                                      "series_title": "全新系列", "series_id": None}],
             max_lookups=0) == 0
+        # client=None（离线出报告）：不调接口，但缓存命中照样补第一章
+        _s_none = [{"novel_id": 55516, "is_series": True, "series_title": "某系列",
+                    "series_id": 777}]
+        assert recommend.enrich_series(conn, None, _s_none, max_lookups=10) == 1, \
+            "无 client 时应该仍能用 series_first 缓存"
+        assert _s_none[0]["first_novel_id"] == 55501, "离线时缓存未生效"
+
+        # 系列续章（series_recent）：捞的就是"你还没读的新章节"，不能被改指向第一章
+        _cont = [{"novel_id": 55530, "is_series": True, "series_title": "某系列",
+                  "series_id": 777, "label_source": "series_recent"}]
+        assert recommend.enrich_series(conn, None, _cont, max_lookups=10) == 0, \
+            "续章不该算作『已改为指向第一章』"
+        assert "first_novel_id" not in _cont[0] and "first_url" not in _cont[0], \
+            "续章不应改指向第一章"
+        assert _cont[0]["chapter_count"] == 16, "续章应补上总章数"
+        _rc = dict(rec_s)
+        _rc["label_source"] = "series_recent"
+        _it_cont = recommend.to_item(_rc, 0.7, [])
+        _it_cont.update({"rank": 3, "tier": "可看", "boost_tags": [], "boosted": False,
+                         "chapter_count": 16})
+        _h = recommend.render_report(cfg, [_it_cont], [], 1, 0.7)
+        _meta = _h.split('class="meta"')[1].split("</div>")[0]
+        assert "系列《某系列》" in _meta and "共&nbsp;16&nbsp;章" in _meta, \
+            f"续章应显示系列名 + 总章数: {_meta[:90]}"
+        assert "1/16" not in _meta, "续章不该显示「1/16」（它指向的就是自己那一章）"
 
         # 报告渲染：标题/链接换成第一章，标注共几章，点击上报仍记推荐的那一章
         it_s = recommend.to_item(rec_s, 0.9, [])
@@ -763,9 +812,52 @@ def main():
         assert "id=55501" in html_s and 'data-open-id="55501"' in html_s, \
             "报告链接未指向系列第一章"
         assert 'data-id="55516"' in html_s, "点击上报应仍记模型推荐的那一章"
-        assert "系列 1/16" in html_s and "共 16 章" in html_s, "系列章节数未展示"
+        # 系列名与章节数都要在（章节数用 &nbsp; 连成整体，避免手机上「章」单独掉行）
+        _flat_s = html_s.replace("&nbsp;", " ")
+        assert "系列《某系列》" in _flat_s, "系列名未展示"
+        assert "1/16" in _flat_s and "共 16 章" in _flat_s, "系列章节数未展示"
+        # 没解析到第一章的系列：只有系列名，不能退化成一句光秃秃的「系列」
+        it_n = recommend.to_item(rec_s, 0.5, [])
+        it_n.update({"rank": 2, "tier": "可看", "boost_tags": [], "boosted": False})
+        html_n = recommend.render_report(cfg, [it_n], [], 1, 0.7)
+        _meta_n = html_n.split('class="meta"')[1].split("</div>")[0]
+        assert "系列《某系列》" in _meta_n and "章" not in _meta_n, \
+            f"未解析第一章的系列应只显示系列名: {_meta_n[:80]}"
         print(f"{PASS_MARK} 系列第一章：老行按标题/接口解析 series_id，缓存命中零请求，"
-              "报告链接指向第一章")
+              "报告链接指向第一章且同时显示系列名")
+
+        # 同一系列只留分数最高的一章：报告把系列作品统一指向「第 1 章」，同系列的
+        # 多个章节会显示成完全一样的标题，看起来像重复卡片
+        _ds = recommend.dedupe_series([
+            {"novel_id": 1, "series_id": 9, "series_title": "甲", "score": 0.9},
+            {"novel_id": 2, "series_id": 9, "series_title": "甲", "score": 0.5},
+            {"novel_id": 3, "series_id": None, "series_title": "乙", "score": 0.4},
+            {"novel_id": 4, "series_id": None, "series_title": "乙", "score": 0.3},
+            {"novel_id": 5, "series_id": None, "series_title": None, "score": 0.2},
+            {"novel_id": 6, "series_id": None, "series_title": None, "score": 0.1},
+        ])
+        assert [i["novel_id"] for i in _ds] == [1, 3, 5, 6], \
+            f"系列去重错误: {[i['novel_id'] for i in _ds]}"
+        assert _ds[0]["score"] == 0.9, "去重应保留分数最高的那一章"
+        # 有 series_id 的新行 + 只有系列标题的老行，必须归到同一系列（否则重复照样在）
+        _ds2 = recommend.dedupe_series([
+            {"novel_id": 10, "series_id": 77, "series_title": "丙",
+             "author": "甲", "score": 0.8},
+            {"novel_id": 11, "series_id": None, "series_title": "丙",
+             "author": "甲", "score": 0.6},
+        ])
+        assert [i["novel_id"] for i in _ds2] == [10], \
+            f"有 id 的新行与只有标题的老行未合并: {[i['novel_id'] for i in _ds2]}"
+        # 不同作者的同名系列不能错并成一个
+        _ds3 = recommend.dedupe_series([
+            {"novel_id": 20, "series_id": None, "series_title": "短編集",
+             "author": "甲", "score": 0.8},
+            {"novel_id": 21, "series_id": None, "series_title": "短編集",
+             "author": "乙", "score": 0.7},
+        ])
+        assert len(_ds3) == 2, "不同作者的同名系列被错并了"
+        print(f"{PASS_MARK} 系列去重：同 series_id / 同系列标题只留最高分的一章，"
+              "无系列作品互不影响")
 
         # 屏蔽记录已入库（含命中标签）
         row = conn.execute(
@@ -960,7 +1052,8 @@ def main():
         import urllib.error
         import urllib.parse
         import urllib.request
-        httpd = srv.make_server(port=0, db_path=db_path, report_path=tmp / "report.html")
+        httpd = srv.make_server(port=0, db_path=db_path, report_path=tmp / "report.html",
+                                app_dir=tmp / "app")
         port = httpd.server_address[1]
         password = srv._load_password()
         base = f"http://127.0.0.1:{port}"
@@ -973,6 +1066,11 @@ def main():
                 if cookie:
                     req.add_header("Cookie", cookie)
                 return urllib.request.urlopen(req).read()
+
+            def _injected(html_text, name):
+                """取页面里注入的 window.<name> 的值（同一段脚本里可能注入了多个变量）。"""
+                chunk = html_text.split(f"window.{name}=", 1)[1]
+                return json.loads(chunk.split("</script>", 1)[0].split(";window.", 1)[0])
 
             # 未登录：接口 403；报告页直接给登录表单（网址固定，不再带 token）
             try:
@@ -1066,6 +1164,34 @@ def main():
             except urllib.error.HTTPError as e:
                 assert e.code == 410, f"过期/已用的撤销应 410: {e.code}"
             print(f"{PASS_MARK} 撤销：打分前快照 → 原样还原，token 一次性")
+
+            # 刷新不丢标记：报告 HTML 是静态文件，刷新只是重读那份文件，
+            # "已标记"必须由服务端按库里的当前状态注入（window.MARKS），
+            # 否则 F5 一下所有已打分作品全部复活，再点一次就是重复打分
+            # （严重度只升不降，等于往训练集里塞脏样本）。
+            html_marks = urllib.request.urlopen(urllib.request.Request(
+                f"{base}/", headers={"Cookie": cookie})).read().decode("utf-8")
+            assert "window.MARKS=" in html_marks, "报告页未注入已标记状态（window.MARKS）"
+            marks_srv = _injected(html_marks, "MARKS")
+            assert marks_srv.get("30005") == "like", \
+                f"👍 未出现在注入的标记里: {marks_srv.get('30005')}"
+            assert marks_srv.get("34001") == "not_interested", \
+                f"撤销后应还原成不感兴趣: {marks_srv.get('34001')}"
+            assert marks_srv.get("46001") == "not_interested", \
+                f"批量打分的作品也应在注入列表里: {marks_srv.get('46001')}"
+            # 非用户点的标签不该显示成"已标记"：老化转负（title_skipped）不是点了按钮
+            assert "36001" not in marks_srv, \
+                f"title_skipped 不该出现在已标记状态里: {marks_srv.get('36001')}"
+            assert set(marks_srv.values()) <= {"like", "mid", "dislike",
+                                               "not_interested"}, \
+                f"注入了非法档位: {set(marks_srv.values())}"
+            # 手机版同一份数据，同样要注入（/m 上刷新一样会丢）
+            html_marks_m = urllib.request.urlopen(urllib.request.Request(
+                f"{base}/m", headers={"Cookie": cookie})).read().decode("utf-8")
+            assert "window.MARKS=" in html_marks_m and '"30005":"like"' in html_marks_m, \
+                "手机版报告页未注入已标记状态"
+            print(f"{PASS_MARK} 刷新不丢标记：服务端按库里当前状态注入 window.MARKS"
+                  "（只含四档显式打分，不含老化转负）")
             # 🔖 稍后再看：转发到 pixiv marker（离线桩），不往库里写任何行/标签
             orig_marker = srv._marker_novel
             marker_calls = []
@@ -1081,12 +1207,22 @@ def main():
                 assert conn.execute(
                     "SELECT COUNT(*) c FROM novels WHERE novel_id=30007"
                 ).fetchone()["c"] == 0, "marker 不应在 novels 表新增行（不改变训练标签）"
+                # 标记成功的作品要在本地记一笔：pixiv 上标好了，但报告页刷新时
+                # 拿不到这个事实，🔖 会变回未按下（下次 GET 注入 window.LATER 恢复）
+                assert db.marker_ids(conn) == [30007], \
+                    f"read_later 未记入 markers 表: {db.marker_ids(conn)}"
+                html_later = urllib.request.urlopen(urllib.request.Request(
+                    f"{base}/", headers={"Cookie": cookie})).read().decode("utf-8")
+                later_srv = _injected(html_later, "LATER")
+                assert 30007 in later_srv, f"报告页未注入已标记的 🔖: {later_srv}"
+                # 失败的一次不能记（否则刷新后 🔖 假装标好了）
                 srv._marker_novel = _marker_boom
                 try:
-                    _post("/api/read_later", {"novel_id": 30007, "password": password})
+                    _post("/api/read_later", {"novel_id": 30008, "password": password})
                     assert False, "pixiv 未登录（SystemExit）应返回 500"
                 except urllib.error.HTTPError as e:
                     assert e.code == 500, f"marker 失败应 500: {e.code}"
+                assert 30008 not in db.marker_ids(conn), "失败的 marker 不该记入本地"
             finally:
                 srv._marker_novel = orig_marker
 
@@ -1230,6 +1366,155 @@ def main():
                     httpd.handle_error(None, ("192.168.178.49", 38740))
             assert "RuntimeError" in buf_bug.getvalue(), \
                 "非断连异常仍应打印 traceback（否则会掩盖真实 bug）"
+
+            # ---- 安卓离线客户端：快照下发 + 断网排队回传 ----
+            # 手机端不解析 report.html，改为拉 /api/sync/snapshot 的结构化快照；
+            # 断网期间打的分/点击先排队，联网后 POST /api/sync/push 整批回传。
+            from datetime import datetime as _dt
+
+            for nid, lab, src in ((61001, None, "recommended_recent"),
+                                  (61002, None, "recommended_recent"),
+                                  (61003, 1, "bookmark_public")):
+                db.upsert_novel(conn, fake_novel(nid, ["奇幻"], 610), label=lab,
+                                label_source=src)
+            conn.commit()
+            snap_items = [{"novel_id": nid, "title": f"测试小说{nid}", "author": "作者",
+                           "tags": ["奇幻"], "score": 0.6, "tier": "可看",
+                           "rank": i + 1, "label_source": "recommended_recent",
+                           "source_badge": "推荐流"}
+                          for i, nid in enumerate((61001, 61002, 61003))]
+            report_json.write(report_json.build(snap_items, generated_at="2026-10-29 12:00"),
+                              report_json.path_for(tmp / "report.html"))
+
+            def _get(path, pw=None):
+                req = urllib.request.Request(f"{base}{path}")
+                if pw:
+                    req.add_header("X-PNR-Password", pw)
+                return json.loads(urllib.request.urlopen(req).read())
+
+            ping = _get("/api/sync/ping")     # 探测端点：不需要登录（只回版本/时间）
+            assert ping["ok"] and ping["app"] == "pixiv-novel-recommender", ping
+            assert ping["items"] == 3 and ping["revision"], f"ping 未回快照信息: {ping}"
+            try:
+                _get("/api/sync/snapshot")
+                assert False, "快照未登录应被拒绝"
+            except urllib.error.HTTPError as e:
+                assert e.code == 403, f"未登录快照应 403: {e.code}"
+            snap = _get("/api/sync/snapshot", password)
+            assert [i["novel_id"] for i in snap["items"]] == [61001, 61002], \
+                f"快照应过滤掉已标注作品: {snap['items']}"
+            assert snap["filtered"] == 1, "快照未报告过滤数量"
+
+            # 来源视图也要进快照：App 点来源 chip 时靠 source_rank 按**该通道**重排
+            # 名次，靠 source_items 拿到没挤进混排的那批卡。只按徽标过滤会多出一倍
+            # （推荐流混排 141 部、它自己的榜单只有 50 部），数字必须跟网页 chip 一致。
+            _sv_main = [{"novel_id": 62001, "title": "同好榜内", "tags": [],
+                         "label_source": "peer_recent", "source_badge": "同好收藏",
+                         "score": .7, "tier": "强推", "rank": 1,
+                         "source_rank": 3, "source_tier": "可看"}]
+            _sv_extra = [{"novel_id": 62002, "title": "同好榜外", "tags": [],
+                          "label_source": "peer_recent", "source_badge": "同好收藏",
+                          "score": .6, "source_rank": 4, "source_tier": "略过",
+                          "source_only": True}]
+            _sv = report_json.build(_sv_main, generated_at="2026-10-29 12:00",
+                                    source_facets=[{"source": "peer_recent",
+                                                    "badge": "同好收藏", "n": 50}],
+                                    source_extra=_sv_extra)
+            assert _sv["count"] == 1 and _sv["source_count"] == 1, \
+                f"混排条数与来源视图条数必须分开统计: {_sv['count']}/{_sv['source_count']}"
+            assert _sv["source_facets"][0]["n"] == 50, "chip 数字应等于来源榜单条数"
+            assert _sv["items"][0]["source_rank"] == 3, "混排卡也要带通道名次"
+            assert _sv["source_items"][0]["source_only"] is True, \
+                "来源视图专用卡要标 source_only（客户端默认不渲染）"
+            # 同一部作品两边都有时只留混排那份，否则客户端列表 key 会重复
+            assert report_json.build(_sv_main, source_extra=_sv_main)["source_count"] == 0, \
+                "混排里已有的作品不该再进 source_items"
+            print(f"{PASS_MARK} 安卓快照：来源视图（source_rank / source_items / chip 条数）")
+
+            # 应用内更新：电脑上 ./gradlew exportApk 产出 data/app/{pnr-x.y.apk,latest.json}，
+            # 手机在设置页点「检查更新 / 下载并安装」，不用再插数据线 adb install
+            try:
+                _get("/api/app/version", password)
+                assert False, "没导出过 APK 时应回 404"
+            except urllib.error.HTTPError as e:
+                assert e.code == 404 and "exportApk" in e.read().decode("utf-8"), \
+                    "未导出 APK 应给出可操作的提示"
+            try:
+                _get("/api/app/version")
+                assert False, "版本接口未登录应被拒绝"
+            except urllib.error.HTTPError as e:
+                assert e.code == 403, f"未登录版本接口应 403: {e.code}"
+
+            app_dir = tmp / "app"
+            app_dir.mkdir(parents=True, exist_ok=True)
+            apk_bytes = b"PK\x03\x04fake-apk" + bytes(range(256)) * 4
+            (app_dir / "pnr-9.9.apk").write_bytes(apk_bytes)
+            (app_dir / "latest.json").write_text(json.dumps({
+                "app": "pixiv-novel-recommender", "version_code": 99,
+                "version_name": "9.9", "file": "pnr-9.9.apk",
+                "size": len(apk_bytes),
+                "sha256": hashlib.sha256(apk_bytes).hexdigest(),
+                "built_at": "2026-10-30T00:00:00Z"}), encoding="utf-8")
+            ver = _get("/api/app/version", password)
+            assert ver["version_code"] == 99 and ver["version_name"] == "9.9", ver
+            assert ver["size"] == len(apk_bytes), "size 应取文件实际大小，不信 latest.json"
+            assert ver["download"] == "/api/app/download", ver
+            req_apk = urllib.request.Request(f"{base}/api/app/download")
+            req_apk.add_header("X-PNR-Password", password)
+            with urllib.request.urlopen(req_apk) as resp_apk:
+                assert resp_apk.headers["Content-Type"] == \
+                    "application/vnd.android.package-archive", resp_apk.headers["Content-Type"]
+                assert resp_apk.read() == apk_bytes, "下载内容与导出的 APK 不一致"
+            # latest.json 的 file 只取 basename：写 ../ 也逃不出 data/app/
+            # （这里指向仓库里的 server.py，取完 basename 后 data/app/server.py 不存在）
+            (app_dir / "latest.json").write_text(
+                json.dumps({"version_code": 99, "file": "../../server.py"}),
+                encoding="utf-8")
+            try:
+                _get("/api/app/version", password)
+                assert False, "latest.json 指向目录外时应 404"
+            except urllib.error.HTTPError as e:
+                assert e.code == 404, f"路径穿越应 404: {e.code}"
+            print(f"{PASS_MARK} 应用内更新：版本接口 / APK 下发 / 未导出与路径穿越都挡住")
+
+            old_ts = int(_dt(2026, 10, 20, 9, 0).timestamp() * 1000)
+            ops = [
+                {"id": "smoke-op-1", "kind": "feedback", "novel_id": 61001,
+                 "verdict": "like", "ts": old_ts},
+                {"id": "smoke-op-2", "kind": "click", "novel_id": 61002, "ts": old_ts},
+                {"id": "smoke-op-3", "kind": "tag_block", "add": ["离线屏蔽标签"]},
+                {"id": "smoke-op-4", "kind": "feedback", "novel_id": 61002,
+                 "verdict": "not-a-verdict"},
+            ]
+            res = json.loads(_post("/api/sync/push",
+                                   {"ops": ops, "password": password}))
+            assert res["applied"] == 3, f"回传成功数错误: {res}"
+            by_id = {r["id"]: r for r in res["results"]}
+            assert by_id["smoke-op-1"]["ok"] and by_id["smoke-op-1"]["label"] == 1
+            assert by_id["smoke-op-2"]["ok"]
+            assert by_id["smoke-op-4"]["ok"] is False and by_id["smoke-op-4"]["permanent"]
+            assert conn.execute("SELECT label_source FROM novels WHERE novel_id=61001") \
+                .fetchone()["label_source"] == "explicit_like", "离线打分未入库"
+            # 点击按**原始时间**入库：老化窗口从点击时刻算，不是回传时刻
+            clicked_at = conn.execute(
+                "SELECT clicked_at FROM impressions WHERE novel_id=61002").fetchone()
+            assert clicked_at["clicked_at"] == _dt(2026, 10, 20, 9, 0).isoformat(), \
+                f"离线点击未按原始时间入库: {dict(clicked_at)}"
+            assert "离线屏蔽标签" in blocklist.load(), "离线屏蔽标签未落盘"
+
+            # 幂等：同一批 op 重发（网络抖动 / 客户端没收到响应）不能重复生效
+            res2 = json.loads(_post("/api/sync/push",
+                                    {"ops": ops, "password": password}))
+            assert all(r.get("duplicate") for r in res2["results"]), \
+                f"重复回传未被识别: {res2['results']}"
+            assert res2["results"][0]["label"] == 1, "重复回传应回放首次结果"
+            # 回传后的作品再拉快照就不该出现（手机上不会重复打分同一部）
+            snap2 = _get("/api/sync/snapshot", password)
+            assert [i["novel_id"] for i in snap2["items"]] == [61002], \
+                f"已回传作品仍在快照里: {snap2['items']}"
+            blocklist.update(remove=["离线屏蔽标签"])
+            print(f"{PASS_MARK} 安卓同步：快照过滤已标注项 / 点击按原始时间入库 / "
+                  f"重复回传幂等 / 回传后不再下发")
         finally:
             httpd.shutdown()
         print(f"{PASS_MARK} 反馈服务器：密码登录 / 会话 Cookie / 插件密码上报 / 标签屏蔽 / 异常转 500 / 电脑版+手机版报告页全部可用")
@@ -1324,7 +1609,8 @@ def main():
         sub_ids = [i["novel_id"] for i in sub_items]
         assert sub_ids == [37001], f"订阅展示错误（37002 应被 R-18 屏蔽）: {sub_ids}"
         html_sub = recommend.render_report(cfg, [], [], 0, None, sub_items)
-        assert "📬 订阅标签新作（1）" in html_sub and "sendFb" in html_sub
+        # 订阅作品不再有自己的面板标题，靠卡片徽标标明来源
+        assert "订阅标签" in html_sub and "sendFb" in html_sub
         assert 'data-v="not_interested"' in html_sub, "订阅区块缺少 🚫 不感兴趣按钮"
         assert "sendLater" in html_sub, "订阅区块缺少 🔖 稍后再看按钮"
 
@@ -1336,8 +1622,7 @@ def main():
         assert all(i["novel_id"] != 37003 for i in sub_after), \
             "已标 🚫 的订阅候选不应再被推荐"
 
-        # 推荐 / 订阅标签 分成两个可切换面板：两段都有内容时出现切换标签，
-        # 推荐默认激活，订阅面板在 DOM 里但初始隐藏（display:none）
+        # 所有来源混排在同一个列表里：不再有可切换面板，订阅作品和推荐作品同池排序
         from recommend import to_item as _to_item
         _rec = {"novel_id": 38001, "title": "推荐作", "user_name": "作者甲",
                 "tags": json.dumps(["奇幻"]), "text_length": 1000,
@@ -1346,17 +1631,149 @@ def main():
         rec_items = [_to_item(_rec, 0.8, [])]
         rec_items[0].update(rank=1, tier="强推", beat_pct=90, boosted=False,
                             boost_tags=[])
-        html_tabs = recommend.render_report(cfg, rec_items, [], 0, None, sub_items)
-        assert 'class="tabs"' in html_tabs and 'data-panel="rec"' in html_tabs \
-            and 'data-panel="sub"' in html_tabs, "推荐/订阅未分成可切换页面"
-        assert 'id="panel-rec" class="panel active"' in html_tabs, "推荐面板未默认激活"
-        assert 'id="panel-sub" class="panel"' in html_tabs, "订阅面板未渲染"
-        html_tabs_m = recommend.render_report(cfg, rec_items, [], 0, None, sub_items,
-                                              mobile=True)
-        assert 'class="tabs"' in html_tabs_m and 'id="panel-sub"' in html_tabs_m, \
-            "手机版推荐/订阅未分面板"
-        print(f"{PASS_MARK} 订阅标签：增量抓取/游标窗口/独立区块推荐 + 四档打分按钮")
-        print(f"{PASS_MARK} 报告分页：推荐与订阅标签拆成可切换面板（电脑版+手机版）")
+        html_mix = recommend.render_report(cfg, rec_items, [], 0, None, sub_items)
+        assert 'class="tabs"' not in html_mix and "panel-sub" not in html_mix, \
+            "推荐/订阅仍被拆成两个面板"
+        assert 'id="panel-items" class="panel active"' in html_mix, "混排面板未激活"
+        # 两批作品在同一个 panel 里
+        _panel = html_mix.split('id="panel-items"')[1]
+        assert "推荐作" in _panel and sub_items[0]["title"] in _panel, \
+            "订阅作品没有和推荐作品混在同一个列表"
+        # 同一部作品同时出现在两个通道时只渲染一次
+        _dup = recommend.merge_items(rec_items, rec_items, sub_items)
+        assert len(_dup) == 1 + len(sub_items), f"混排未去重: {[i['novel_id'] for i in _dup]}"
+        assert recommend.merge_items(rec_items, [rec_items[0]])[0]["rank"] == 1, \
+            "去重应保留先出现（带名次）的那一份"
+        html_mix_m = recommend.render_report(cfg, rec_items, [], 0, None, sub_items,
+                                             mobile=True)
+        assert "panel-sub" not in html_mix_m and 'id="panel-items"' in html_mix_m, \
+            "手机版仍在分面板"
+
+        # 标签筛选：卡片带 data-tags，筛选栏按标签出现次数聚合
+        assert 'data-tags=' in html_mix, "卡片缺少 data-tags，标签筛选无法工作"
+        assert 'id="tagfilter"' in html_mix and 'class="tfchip"' in html_mix, \
+            "报告缺少标签筛选栏"
+        _facets = recommend.tag_facets([{"tags_content": ["奇幻", "战斗"]},
+                                        {"tags_content": ["奇幻"]},
+                                        {"tags_content": ["冷门"]}])
+        assert _facets[0] == {"tag": "奇幻", "n": 2}, f"标签聚合错误: {_facets}"
+        assert all(f["tag"] != "冷门" for f in _facets), \
+            "只出现一次的标签不该进筛选栏（长尾标签用关键词搜）"
+        print(f"{PASS_MARK} 订阅标签：增量抓取/游标窗口/四档打分按钮")
+        print(f"{PASS_MARK} 报告混排：所有来源同池排序（无面板切换）+ 标签筛选栏（电脑版+手机版）")
+
+        # 来源筛选栏：混排后「同好收藏今天给了几部」在 200 张卡里靠肉眼找徽标找不到，
+        # 必须能一键筛出来。卡片带 data-source，筛选栏按 label_source 聚合、单选。
+        assert 'data-source=' in html_mix, "卡片缺少 data-source，来源筛选无法工作"
+        assert 'id="srcfilter"' in html_mix and 'class="tfchip sfchip"' in html_mix, \
+            "电脑版缺少来源筛选栏"
+        assert 'id="srcfilter"' in html_mix_m, "手机版缺少来源筛选栏"
+        _src_items = [
+            {"novel_id": 1, "label_source": "recommended_recent", "tags": []},
+            {"novel_id": 2, "label_source": "recommended_recent", "tags": []},
+            {"novel_id": 3, "label_source": "peer_recent", "tags": []},
+            {"novel_id": 4, "label_source": "subscription", "tags": []},
+            {"novel_id": 5, "label_source": None, "tags": []},   # 无来源：不进筛选栏
+        ]
+        _sf = recommend.source_facets(_src_items)
+        assert [f["source"] for f in _sf] == ["subscription", "peer_recent",
+                                              "recommended_recent"], \
+            f"来源聚合/排序错误（应排除空来源、按固定顺序）: {_sf}"
+        assert _sf[1] == {"source": "peer_recent", "badge": "同好收藏", "n": 1}, \
+            f"来源徽标文案错误: {_sf[1]}"
+        # 来源徽标必须是可见的胶囊，不能只是元信息行尾的一串绿字
+        _css = recommend.render_report(cfg, _src_items, [], 0, None)
+        assert ".meta .src{" in _css and "border-radius" in _css.split(".meta .src{")[1][:200], \
+            "来源徽标缺少胶囊样式（混在元信息里认不出来）"
+        print(f"{PASS_MARK} 来源筛选：data-source + 单选 chip（同好收藏/订阅标签可一键筛出）")
+
+        # 来源视图：点来源 chip 切到该通道自己的榜单（各取分数最高的 N 部，
+        # 名次/档位按本通道重算）。混排 top_n 部不受影响，专用卡默认 hidden。
+        _pool = ([{"novel_id": 100 + i, "label_source": "peer_recent", "score": 1 - i * .01,
+                   "tags": []} for i in range(60)]
+                 + [{"novel_id": 200 + i, "label_source": "subscription", "score": .5,
+                     "tags": []} for i in range(3)])
+        _sl = recommend.source_lists(_pool, 50)
+        assert len(_sl["peer_recent"]) == 50, f"来源榜单应按 N 截断: {len(_sl['peer_recent'])}"
+        assert [i["source_rank"] for i in _sl["peer_recent"][:3]] == [1, 2, 3], \
+            "source_rank 应从 1 开始按分数顺序编号"
+        assert len(_sl["subscription"]) == 3, "池子里不够就有多少取多少（系列续章常常只有个位数）"
+        assert recommend.source_facets([], {"peer_recent": 50})[0]["n"] == 50, \
+            "chip 上的数字应等于来源视图条数，而不是混排里的条数"
+
+        _sv_items = ([{"novel_id": 300 + i, "label_source": "peer_recent",
+                       "score": 1 - i * .02, "rank": i + 1, "tier": "略过",
+                       "source_rank": i + 1, "source_tier": "强推" if i == 0 else "略过",
+                       "tags": [], "title": f"同好{i}"} for i in range(2)]
+                     + [{"novel_id": 400, "label_source": "recommended_recent",
+                         "score": .9, "rank": 1, "tier": "强推", "tags": [],
+                         "title": "推荐流作品"}])
+        _html_sv = recommend.render_report(cfg, _sv_items[:2], [], 0, None,
+                                           source_extra=[_sv_items[2]],
+                                           source_sizes={"peer_recent": 2,
+                                                         "recommended_recent": 1})
+        assert 'data-extra="1"' in _html_sv and "hidden data-extra" in _html_sv, \
+            "来源视图专用卡必须默认 hidden（否则默认页会多于 top_n 部）"
+        assert 'data-srank="1"' in _html_sv and 'data-stier="强推"' in _html_sv, \
+            "来源视图需要 source_rank / source_tier 才能在切视图时重排名次"
+        assert 'id="viewhint"' in _html_sv and 'id="viewback"' in _html_sv, \
+            "缺少「正在看某来源」的提示条与返回入口"
+        _hdr = re.search(r"混排展示 (\d+) 部", _html_sv)
+        assert _hdr and _hdr.group(1) == "2", \
+            f"头部「混排展示」应只数混排主体（2 部），不含来源视图专用卡: {_hdr and _hdr.group(0)}"
+        print(f"{PASS_MARK} 来源视图：每来源 top N + 名次/档位重算 + 专用卡默认隐藏")
+
+        # 新作品来源配额：质量塔对刚发布的作品有系统性偏差（订阅通道口味塔与推荐流
+        # 持平、质量塔只有 1/3），纯按分数混排时几乎进不了报告，配额给保底席位
+        def _qi(nid, src, score, author="甲", explore=False):
+            return {"novel_id": nid, "label_source": src, "score": score,
+                    "author": author, "tags": [], "title": f"作品{nid}",
+                    "explore": explore}
+
+        _qpool = [_qi(1, "recommended_recent", 0.9), _qi(2, "recommended_recent", 0.8),
+                  _qi(3, "subscription", 0.20), _qi(4, "subscription", 0.10),
+                  _qi(5, "subscription", 0.05), _qi(6, "recommended_recent", 0.7),
+                  _qi(7, "recommended_recent", 0.6)]
+        _qsel = [_qi(1, "recommended_recent", 0.9), _qi(2, "recommended_recent", 0.8),
+                 _qi(6, "recommended_recent", 0.7), _qi(7, "recommended_recent", 0.6)]
+        _qout = recommend.apply_source_quota(_qpool, _qsel, {"subscription": 2}, 2)
+        assert sum(1 for i in _qout if i["label_source"] == "subscription") == 2, \
+            f"配额未补足: {[(i['novel_id'], i['label_source']) for i in _qout]}"
+        assert len(_qout) == len(_qsel), "配额应等量替换，不能改变报告长度"
+        assert _qout == sorted(_qout, key=lambda i: -i["score"]), "配额后未按分数重排"
+        # 分数已经够的时候不干预
+        assert recommend.apply_source_quota(_qpool, _qout, {"subscription": 1}, 2) == _qout, \
+            "该来源已达标时配额不该动手"
+        # 探索位是刻意保留的反馈采样，不能被挤掉
+        _qsel2 = [_qi(1, "recommended_recent", 0.9),
+                  _qi(2, "recommended_recent", 0.8, explore=True)]
+        _qout2 = recommend.apply_source_quota(_qpool, _qsel2, {"subscription": 1}, 2)
+        assert any(i["explore"] for i in _qout2), "配额挤掉了探索位"
+        # 另一个来源也才刚够保底时，不能拿它去换
+        _qout3 = recommend.apply_source_quota(
+            _qpool, [_qi(1, "new_recent", 0.9), _qi(2, "new_recent", 0.8),
+                     _qi(6, "recommended_recent", 0.7)],
+            {"new_recent": 2, "subscription": 1}, 2)
+        assert sum(1 for i in _qout3 if i["label_source"] == "new_recent") == 2, \
+            f"另一个保底来源被挤掉了: {[i['label_source'] for i in _qout3]}"
+        assert "source_quota" in cfg["recommend"], "默认配置缺少 recommend.source_quota"
+        print(f"{PASS_MARK} 来源配额：按分数不足时补位、等量替换、不挤探索位/其他保底来源")
+
+        # record=False：混排模式下不在这里记分——订阅候选并进大池子后可能一部都
+        # 进不了 top_n，在这里全记分等于把它们标成"已展示"，下一轮排到队尾永远轮不到
+        for _nid in (37007, 37008):
+            db.upsert_novel(conn, fake_novel(_nid, ["奇幻"], 101),
+                            label=None, label_source="subscription")
+        conn.commit()
+        mixed = subscribe.score_and_render_items(conn, model_t, ["R-18"], {},
+                                                 record=False)
+        assert all("scored" in i for i in mixed), \
+            "record=False 应保留 scored 标记，供调用方判断该不该记分"
+        assert not conn.execute(
+            "SELECT 1 FROM scores WHERE novel_id IN (37007, 37008)").fetchone(), \
+            "record=False 时不该记分（没进报告的作品不能被当成已展示）"
+        conn.execute("DELETE FROM novels WHERE novel_id IN (37007, 37008)")
+        conn.commit()
 
         # max_items 展示上限：候选多于上限时按分数取前 N（回看窗口拉长后防报告过长）
         for _nid in (37005, 37006):
@@ -1475,6 +1892,36 @@ def main():
         conn.commit()
         print(f"{PASS_MARK} 推荐补充：已曝光未处理的推荐作品继续进报告，"
               "已处理/已屏蔽/本次已展示的不重复补")
+
+        # 新作采样的发布日期下限：跨时间采样捞到的老作品不进推荐池（否则
+        # 2010~2013 的采样结果会按收藏数霸占「新作采样」榜单前排）
+        db.upsert_novel(conn, fake_novel(39021, ["奇幻"], 101,
+                                         create_date="2012-08-14T00:00:00+09:00"),
+                        label=None, label_source="new_recent")
+        db.upsert_novel(conn, fake_novel(39022, ["奇幻"], 101,
+                                         create_date="2026-10-20T00:00:00+09:00"),
+                        label=None, label_source="new_recent")
+        conn.commit()
+        pend_all = [i["novel_id"] for i in
+                    recommend.pending_recommend_items(conn, model_t, [], {})]
+        assert 39021 in pend_all and 39022 in pend_all, "不设下限时新旧都应进池"
+        pend_new = [i["novel_id"] for i in recommend.pending_recommend_items(
+            conn, model_t, [], {}, new_recent_since="2025-11-01")]
+        assert 39021 not in pend_new and 39022 in pend_new, \
+            f"发布日期下限未生效: {pend_new}"
+        # 其他来源不受这条下限影响（同好收藏本来就偏旧，不该被一起砍掉）
+        db.upsert_novel(conn, fake_novel(39023, ["奇幻"], 101,
+                                         create_date="2019-03-01T00:00:00+09:00"),
+                        label=None, label_source="peer_recent")
+        conn.commit()
+        pend_new2 = [i["novel_id"] for i in recommend.pending_recommend_items(
+            conn, model_t, [], {}, new_recent_since="2025-11-01")]
+        assert 39023 in pend_new2, "发布日期下限只应作用于 new_recent"
+        conn.execute("DELETE FROM scores WHERE novel_id IN (39021, 39022, 39023)")
+        conn.execute("DELETE FROM novels WHERE novel_id IN (39021, 39022, 39023)")
+        conn.commit()
+        print(f"{PASS_MARK} 新作采样发布日期下限：跨时间采样捞到的老作品不进推荐池，"
+              "其他来源不受影响")
 
         # 点击才算曝光：推荐流来源只有点开读过才转负，没点击的留在池里
         db.upsert_novel(conn, fake_novel(39011, ["奇幻"], 101,
@@ -1602,6 +2049,81 @@ def main():
         assert got_flaky == [77] and flaky["calls"] == 2, \
             f"瞬时失败应重试一次并继续: {got_flaky}, calls={flaky['calls']}"
         print(f"{PASS_MARK} 接口瞬时失败自动重试一次，采集通道不被截断")
+
+        # ---- 3.47b 限流识别：pixivpy 不抛异常，返回 {'error': {'message': 'Rate Limit'}} ----
+        # 出报告解析系列第一章会连调上百次接口，中途被限流后每次调用都"正常返回一个
+        # 没有数据的响应"。若只按字段缺失判断，就会把限流当成"这部作品没有系列"，
+        # 静默丢掉整批解析结果（实测 152 部系列里有 21 部这样被漏掉）。
+        from core.pixiv_client import _is_rate_limited
+        c.retry_base_delay = 0  # 退避不真等（真实值是 8s 起，见 retry_base_delay）
+        rl = {"error": {"message": "Rate Limit", "reason": "",
+                        "user_message": "", "user_message_details": {}}}
+        assert _is_rate_limited(rl), "限流响应未被识别"
+        assert _is_rate_limited({"error": {"message": "", "reason": "Rate Limit"}}), \
+            "限流信息在 reason 里时未识别"
+        assert not _is_rate_limited({"error": {"message": "Not Found"}}), \
+            "404 不该被当成限流（重试没用）"
+        assert not _is_rate_limited({"novel": {"id": 1}}), "正常响应被误判为限流"
+        assert not _is_rate_limited(None), "None 被误判为限流"
+
+        # 限流后重试拿到真数据：模拟"第一次限流、第二次成功"
+        seq = {"n": 0}
+
+        def rl_detail(nid):
+            seq["n"] += 1
+            if seq["n"] == 1:
+                return rl
+
+            class R:  # 真实响应是 pixivpy 的 JsonDict，同时支持 .novel 属性访问
+                novel = {"id": nid, "series": {"id": 4242}}
+            return R()
+
+        c.api.novel_detail = rl_detail
+        sid = c.novel_series_id(999)
+        assert sid == 4242 and seq["n"] == 2, \
+            f"限流后应退避重试并拿到 series_id: sid={sid}, calls={seq['n']}"
+
+        # 持续限流：用完重试次数后返回 None，而不是抛异常把整份报告打挂
+        seq2 = {"n": 0}
+
+        def rl_forever(nid):
+            seq2["n"] += 1
+            return rl
+
+        c.api.novel_detail = rl_forever
+        assert c.novel_series_id(998) is None, "持续限流应返回 None"
+        assert seq2["n"] == 3, f"持续限流应重试 3 次: {seq2['n']}"
+
+        # 非限流错误（作品已删除）不该重试：一次就放弃
+        seq3 = {"n": 0}
+
+        def gone(nid):
+            seq3["n"] += 1
+            return {"error": {"message": "Not Found"}}
+
+        c.api.novel_detail = gone
+        assert c.novel_series_id(997) is None and seq3["n"] == 1, \
+            f"404 不该重试: calls={seq3['n']}"
+
+        # series_first 同样走重试路径
+        seq4 = {"n": 0}
+
+        def rl_series(sid_):
+            seq4["n"] += 1
+            if seq4["n"] == 1:
+                return rl
+
+            class R:
+                novel_series_first_novel = {"id": 50001, "title": "第一章"}
+                novel_series_detail = {"content_count": 12}
+            return R()
+
+        c.api.novel_series = rl_series
+        info = c.series_first(4242)
+        assert info and info["first_novel_id"] == 50001 \
+            and info["chapter_count"] == 12 and seq4["n"] == 2, \
+            f"series_first 限流重试失败: {info}, calls={seq4['n']}"
+        print(f"{PASS_MARK} 限流识别：退避重试拿到数据，持续限流/404 不炸报告")
 
         # ---- 3.47c 新作/检索候选：自动补充"过于频繁"的标签为检索词（不联网）----
         # 语料 100 行（60 正 / 40 负，p0=0.6，中性带 [0.5,1.2]×p0 → 收藏率 [0.3,0.72]）：
@@ -1787,9 +2309,29 @@ def main():
                                "caption": "二次創作です、よろしくお願いします！"})
         assert not is_chinese({"title": "ﾃｽﾄ小説", "caption": ""}), "半角片假名也应识别"
         assert is_chinese({"title": "", "caption": ""}), "标题简介全空无法判定，应保留"
+        # 标题假名规则：简介为空时比例规则没有分母，只能靠标题本身判
+        assert not is_chinese({"title": "あるTS兵の誕生", "caption": ""}), \
+            "标题 3 个平假名 + 空简介，应判日文（否则会进新作采样榜单前排）"
+        assert not is_chinese({"title": "少年戦士ジリオン最大の危機第６話",
+                               "caption": "第６話です"}), \
+            "标题平假名+片假名混用，应判日文"
+        assert not is_chinese({"title": "甘い甘いキス100％", "caption": ""}), \
+            "标题 2 个平假名，无中文标签时应判日文"
+        # 中文语种标签翻案：中文作者爱用日文原题，但会挂 中文 标签
+        assert is_chinese({"title": "甘い甘いキス100％", "caption": "",
+                           "tags": [{"name": "中文"}, {"name": "R-18"}]}), \
+            "挂了中文语种标签的作品不能被假名规则误杀"
+        assert is_chinese({"title": "甘い甘いキス100％", "caption": "",
+                           "tags": ["中國語"]}), "库内字符串形态的标签也要认"
+        # 残留缺口：标题只有 1 个平假名、简介又被片假名稀释时判不出来
+        # （真实案例：「俺の仔猫」/「バンガゼ裏小説」）。单个 の 与「鬼滅の刃」
+        # 这类中文引用无法区分，宁可放过——这类残留约占 new_recent 候选的 0.5%
+        assert is_chinese({"title": "俺の仔猫", "caption": "バンガゼ裏小説"}), \
+            "单个 の 与「鬼滅の刃」这类引用无法区分，宁可放过"
         assert keep_novel({"title": "ようこそ", "caption": "日本語です。",
                            "is_bookmarked": True}), "已收藏作品无条件保留"
-        print(f"{PASS_MARK} 语言过滤：中文/引用日文原名的中文保留，日文英文剔除")
+        print(f"{PASS_MARK} 语言过滤：中文/引用日文原名的中文保留，日文英文剔除"
+              f"（含标题假名规则 + 中文语种标签翻案）")
 
         c_lang = PixivClient({"proxy": "", "request_delay_min": 0, "request_delay_max": 0})
         assert c_lang.only_chinese, "only_chinese 应默认开启"
@@ -2067,28 +2609,32 @@ def main():
             assert set(lines[0].strip()) == {"█"}, f"二维码静区极性错误: {lines[0]!r}"
             print(f"{PASS_MARK} 二维码：局域网地址渲染为终端半块字符（未装 qrcode 则优雅跳过）")
 
-        # ---- 3.48c 图片二维码：生成 PNG（打开查看器由启动横幅负责，测试不弹窗）----
-        img_path = srv_mod.qr_image("http://192.168.1.5:8765/m")
-        if img_path is None:
-            print(f"{PASS_MARK} 图片二维码：依赖缺失时返回 None，不影响服务器启动")
-        else:
-            assert img_path.parent == settings.DATA_DIR and img_path.name == "report_qr.png", \
-                f"图片应存到 data/report_qr.png: {img_path}"
-            assert img_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", \
-                f"生成的不是 PNG 文件: {img_path}"
-            print(f"{PASS_MARK} 图片二维码：data/report_qr.png 生成 PNG，启动时自动用图片查看器打开")
-
-        # ---- 3.5 高价值标签（boost_tags）----
-        from recommend import apply_boost, normalize_boost
+        # ---- 3.5 标签调权（boost_tags）：双向倍率 ----
+        from recommend import apply_boost, normalize_boost, split_boost_tags
         assert abs(apply_boost(0.5, {"X": 3.0}, ["X"]) - 0.75) < 1e-9
         assert abs(apply_boost(0.5, {"X": 2.0, "Y": 3.0}, ["X", "Y"]) - 6 / 7) < 1e-9
         assert apply_boost(0.5, {"X": 3.0}, []) == 0.5
+        # 减分：倍率 <1 必须真的把分数压下去（旧实现用 max(prob, ...) 夹回原分）
+        assert abs(apply_boost(0.5, {"X": 0.5}, ["X"]) - 1 / 3) < 1e-9
+        assert apply_boost(0.5, {"X": 0.4}, ["X"]) < 0.5
+        assert apply_boost(0.9, {"X": 0.5}, ["X"]) < 0.9
+        # 加减混合：倍率连乘，2.0 × 0.5 = 1 → 原分不变
+        assert abs(apply_boost(0.5, {"X": 2.0, "Y": 0.5}, ["X", "Y"]) - 0.5) < 1e-9
         assert normalize_boost({"boost_tags": ["A", "B"], "boost_factor": 2.5}) == \
             {"A": 2.5, "B": 2.5}
         assert normalize_boost({"boost_tags": {"A": 3.0}}) == {"A": 3.0}
+        assert normalize_boost({"boost_tags": {"A": 0.4}}) == {"A": 0.4}, "减分倍率必须被接受"
         assert normalize_boost({"boost_tags": [{"A": 3.0}, {"B": 5.0}]}) == ({"A": 3.0, "B": 5.0}), "字典列表写法应逐项合并（否则会变成假标签名）"
         assert normalize_boost({"boost_tags": {"A": 3.0, "bad": "high"}}) == {"A": 3.0}, "dict 写法的非法倍率应跳过并提示，而不是让推荐崩溃"
-        print(f"{PASS_MARK} boost 赔率加权与配置解析（含非法倍率容错）")
+        # 0 / 负数会让 odds 归零或变号 → 必须拒绝（屏蔽请用 blocked_tags）
+        assert normalize_boost({"boost_tags": {"A": 3.0, "Z": 0}}) == {"A": 3.0}, "倍率 0 应被拒绝"
+        assert normalize_boost({"boost_tags": {"A": 3.0, "N": -2}}) == {"A": 3.0}, "负倍率应被拒绝"
+        assert normalize_boost({"boost_tags": ["A"], "boost_factor": 0}) == {"A": 1.0}, \
+            "boost_factor<=0 应退化为 1.0（无效果）而不是把分数清零"
+        # 展示层方向拆分：加分/减分标签必须分开，否则被降权的作品会挂上 ★
+        up, down = split_boost_tags({"A": 3.0, "B": 0.4, "C": 1.0}, ["A", "B", "C"])
+        assert up == ["A"] and down == ["B"], f"方向拆分错误: {up} / {down}"
+        print(f"{PASS_MARK} boost 赔率调权（加分/减分/混合/非法倍率容错）")
 
         # ---- 3.52 slate 多样性（MMR+作者配额）与分档 ----
         from recommend import apply_diversity, tier_for
@@ -2310,6 +2856,22 @@ def main():
         print(f"{PASS_MARK} boost 生效：加权 {s_boost:.4f} > 原始 {s_plain:.4f}，"
               "命中标签在卡片上带 ★ 标记")
 
+        # 减分方向：倍率 <1 必须真的压低分数，并在卡片上标 ↓（不是 ★）
+        cfg_pen = deepcopy(cfg)
+        cfg_pen["recommend"]["boost_tags"] = {"校园": 0.4}
+        feed_pen = [fake_novel(31003, ["校园", "日常"], 201)]
+        recommend.main(cfg_pen, db_path=db_path, model_path=model_path,
+                       feed=feed_pen, open_browser=False)
+        s_pen = conn.execute("SELECT score FROM scores WHERE novel_id=31003").fetchone()["score"]
+        report_p = (tmp / "report.html").read_text(encoding="utf-8")
+        assert s_pen < s_plain, f"降权未生效：降权后 {s_pen} 未低于原始 {s_plain}"
+        assert 'class="tag tag--penalty"' in report_p and ">↓ 校园<" in report_p, \
+            "报告未把降权标签标在 chip 上（或被误标成 ★）"
+        print(f"{PASS_MARK} 降权生效：降权 {s_pen:.4f} < 原始 {s_plain:.4f}，"
+              "命中标签在卡片上带 ↓ 标记")
+        conn.execute("DELETE FROM scores WHERE novel_id=31003")
+        conn.commit()
+
         # ---- 报告页信息设计：标签分层 / 分档口径 / 「命中」解释 / 折叠 ----
         _rec = {"novel_id": 60001, "title": "分层测试", "user_name": "作者Z",
                 "tags": json.dumps(["R-18", "中文", "中国語", "奇幻", "冒险",
@@ -2518,8 +3080,13 @@ def main():
             "INSERT INTO novels VALUES(51003, '', '[]', 0, 'follow_unbookmarked', '2024-01-01');"
             "INSERT INTO novels VALUES(51004, '', '[]', 0, 'new_unbookmarked', '2024-01-01');"
             "INSERT INTO novels VALUES(51005, '', '[]', 0, 'new_unbookmarked', '2024-01-01');"
+            # v9 语种清理：未标注的日文候选删掉；有点击证据的、中文的保留
+            "INSERT INTO novels VALUES(51006, 'ようこそ', '[]', NULL, 'new_recent', '2024-01-01');"
+            "INSERT INTO novels VALUES(51007, 'ようこそ', '[]', NULL, 'new_recent', '2024-01-01');"
+            "INSERT INTO novels VALUES(51008, '中文作品', '[]', NULL, 'new_recent', '2024-01-01');"
             "INSERT INTO impressions VALUES(51002, '2024-01-01T00:00:00');"
             "INSERT INTO impressions VALUES(51005, '2024-01-01T00:00:00');"
+            "INSERT INTO impressions VALUES(51007, '2024-01-01T00:00:00');"
             "PRAGMA user_version=1;")
         lc.commit()
         lc.close()
@@ -2536,9 +3103,15 @@ def main():
             and legacy_labels[51005] == (0, "new_unbookmarked"), legacy_labels
         # v8：补 novels.series_id（系列第一章跳转用）
         assert "series_id" in cols, f"迁移未补 series_id: {cols}"
-        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 8, "user_version 未升到 8"
+        # v9：清掉未标注的非中文历史候选（有 clicked 曝光证据的保留）
+        left = {r["novel_id"] for r in lc2.execute("SELECT novel_id FROM novels")}
+        assert 51006 not in left, "未标注的日文候选应被 v9 清理"
+        assert 51007 in left, "有点击证据的非中文行不能删"
+        assert 51008 in left, "中文候选不能被误删"
+        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 9, "user_version 未升到 9"
         lc2.close()
-        print(f"{PASS_MARK} run_id 与 v6/v7 迁移：只撤销无点击证据的历史推荐/新作负例")
+        print(f"{PASS_MARK} run_id 与 v6/v7/v9 迁移：撤销无点击证据的历史负例、"
+              f"清理未标注的非中文候选")
 
         # ---- 4. 去重：同一批 feed 再跑一次应零新增 ----
         stats2 = recommend.main(cfg, db_path=db_path, model_path=model_path,

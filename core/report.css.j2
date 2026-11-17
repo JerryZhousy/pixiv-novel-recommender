@@ -74,25 +74,72 @@ header h1{font-size:20px;margin:0 0 8px;letter-spacing:-.01em}
 .model-info[open] summary::before{transform:rotate(90deg)}
 .model-info p{margin:6px 0 0;line-height:1.7}
 
-/* ---------- 面板切换 ---------- */
-.tabs{display:flex;gap:8px;margin:16px 0 12px}
-.tab{flex:0 0 auto;font-size:14px;font-weight:600;border:1px solid var(--line);
-     background:var(--surface);border-radius:9px;padding:8px 16px;cursor:pointer;color:var(--ink-2)}
-.tab:hover{background:var(--surface-2)}
-.tab.active{background:var(--accent);border-color:var(--accent);color:#fff}
-.tab .n{font-size:12px;opacity:.8;margin-left:4px;font-weight:400}
+/* ---------- 面板 ----------
+   所有通道（推荐流/关注/新作/同作者/同好/系列续章/订阅标签）的作品混在同一个
+   列表里按分数排序，不再有可切换的面板；.panel 只作为脚本定位的容器保留。 */
 .panel{display:none}
 .panel.active{display:block}
-h2.sub{font-size:15px;margin:20px 0 10px;color:var(--ink-2);font-weight:600}
+/* 混排列表用 flex 列：来源视图要按「本通道名次」重新排序，用 CSS order 改绘制顺序
+   比搬 350 个 DOM 节点快得多（切视图一次 ~2ms）。卡片仍是满宽、间距不变。 */
+#panel-items{display:flex;flex-direction:column}
 
 /* ---------- 筛选 ---------- */
-.filterbar{display:flex;align-items:center;gap:10px;margin:0 0 12px}
+.filterbar{display:flex;align-items:center;gap:10px;margin:0 0 10px}
 .filterbar input{
   flex:1;min-width:0;font-size:13px;padding:7px 11px;border:1px solid var(--line);
   border-radius:8px;background:var(--surface);color:var(--ink);
 }
 .filterbar input::placeholder{color:var(--ink-3)}
 .filterbar .fcount{font-size:12px;color:var(--ink-3);white-space:nowrap}
+
+/* ---------- 标签筛选栏 ----------
+   混排后一个列表里有几百部，关键词得记住作者怎么拼，标签点一下就能收到同一题材。
+   数字是"当前关键词条件下还有几部带这个标签"，为 0 时变灰不可点。 */
+.tagfilter{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 12px}
+.tagfilter .tf-label{font-size:12px;color:var(--ink-3);margin-right:2px}
+.tfchip{
+  display:inline-flex;align-items:center;gap:5px;font-size:12.5px;line-height:1;
+  border:1px solid var(--line);background:var(--surface);border-radius:999px;
+  padding:5px 10px;cursor:pointer;color:var(--ink-2);
+}
+/* 悬停样式必须排除 .on：`:hover:not(.none)` 的特异性（0,3,0）高于 `.tfchip.on`
+   （0,2,0），不排除的话选中标签的背景会被 hover 的浅灰盖掉，只剩白字贴在白底上。 */
+.tfchip:not(.none):not(.on):hover{background:var(--surface-2);border-color:var(--ink-3)}
+.tfchip .n{font-size:11px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.tfchip.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.tfchip.on:hover{background:var(--accent)}
+.tfchip.on .n{color:rgba(255,255,255,.78)}
+.tfchip.none{opacity:.38;cursor:default}
+.tfclear{
+  font-size:12px;border:1px dashed var(--line);background:transparent;color:var(--ink-2);
+  border-radius:999px;padding:5px 10px;cursor:pointer;
+}
+.tfclear:hover{background:var(--surface-2);border-color:var(--ink-3)}
+/* 折叠用的「展开全部标签」：纯文字按钮，不抢标签的视觉重量 */
+.tfmore{font-size:12px;border:0;background:transparent;color:var(--accent);
+        cursor:pointer;padding:5px 4px}
+.tfmore:hover{text-decoration:underline}
+/* 这些元素默认带 display，靠 [hidden] 藏不住——必须显式声明 */
+.tfchip[hidden],.tfclear[hidden],.tfmore[hidden]{display:none}
+
+/* ---------- 来源筛选栏 ---------- */
+/* 混排之后「同好收藏今天给了几部」在 200 张卡里靠肉眼找徽标是找不到的：
+   来源 chip 点一下就只剩那条通道。样式复用 .tfchip，只是跟标签栏之间加一道
+   细分隔线——两行长得一样的话会分不清哪行是来源、哪行是标签。 */
+.srcfilter{margin-top:-4px;padding-top:10px;border-top:1px dashed var(--line)}
+.sfchip{font-size:12px}
+.sfchip.on{background:var(--ok);border-color:var(--ok);color:#fff}
+.sfchip.on:hover{background:var(--ok)}
+
+/* 来源视图提示条：名次从 1 重新数、列表只剩几十部，不说明一句会以为报告坏了 */
+.viewhint{display:flex;align-items:center;gap:10px;margin:-6px 0 12px;
+          font-size:12.5px;color:var(--ink-2)}
+.viewhint .linkbtn{font-size:12.5px;color:var(--accent);white-space:nowrap;flex:none}
+.viewhint[hidden]{display:none}
+/* 手机版原本隐藏名次（省宽度），但来源视图的意义就是"本通道第几名"，
+   这时必须露出来——JS 切到来源视图时给 body 加 .srcview */
+body.m .srcview .rank,
+body.m.srcview .rank{display:block}
 
 /* ---------- 批量操作栏 ---------- */
 .batchbar{position:sticky;top:0;z-index:9;background:var(--surface);border:1px solid var(--line);
@@ -130,9 +177,16 @@ h2.sub{font-size:15px;margin:20px 0 10px;color:var(--ink-2);font-weight:600}
 .meta{display:flex;flex-wrap:wrap;align-items:center;gap:0 6px;margin-top:3px;
       font-size:12px;color:var(--ink-2)}
 .meta .dot{color:var(--ink-3);opacity:.5}
+/* 系列章节数（1/58 · 共 58 章）整体换行：手机版一行放不下时，
+   不拆开「共 58 章」——否则「章」会单独掉到下一行 */
+.meta .chap{white-space:nowrap}
 .meta .num{font-variant-numeric:tabular-nums}
 .meta .r18{color:var(--bad);font-weight:600}
-.meta .src{color:var(--ok)}
+/* 来源徽标做成小胶囊而不是一行绿字：混排后它在元信息行尾，和「♥ 1.8 万」「👁 18.6 万」
+   长得一样的话，200 张卡里根本认不出哪张来自同好通道（用户原话："完全看不到"）。
+   加个浅底 + 圆角，扫视时能跳出来，但字号仍比标签小，不抢标题的注意力。 */
+.meta .src{color:var(--ok);background:var(--ok-soft);border-radius:999px;
+           padding:1px 7px;font-size:11.5px;line-height:1.5;white-space:nowrap}
 .meta .explore{color:var(--accent-ink)}
 .tier{flex:none;margin-top:1px;font-size:12px;font-weight:700;border-radius:999px;padding:3px 10px}
 .tier.t3{background:var(--ok-soft);color:var(--ok)}
@@ -148,6 +202,10 @@ h2.sub{font-size:15px;margin:20px 0 10px;color:var(--ink-2);font-weight:600}
    "模型认为它像你的口味"比"你给它加过权"更该被一眼看到 */
 .tag--boost{color:var(--warn);border-color:transparent;background:var(--warn-soft)}
 .tag--hit{background:var(--accent-soft);border-color:transparent;color:var(--accent-ink);font-weight:500}
+/* 已降权（boost_tags 倍率 <1）：去掉底色、压暗文字 + 虚线下划线，
+   和"被加权"的 ★ 金色一眼可分——它表示"这个标签把分数往下拉" */
+.tag--penalty{color:var(--ink-3);border-color:transparent;border-bottom:1px dashed var(--line);
+              background:transparent;text-decoration:line-through;text-decoration-color:var(--line)}
 .tag-more{font-size:12px;line-height:1.5;background:var(--surface);border:1px solid var(--line);
           border-radius:5px;padding:1px 8px;color:var(--ink-2);cursor:pointer}
 .tag-more:hover{background:var(--surface-2)}
@@ -244,7 +302,14 @@ body.m .wrap{max-width:640px;padding:14px 12px 8px}
 body.m header h1{font-size:19px}
 body.m .sleepbtn{min-height:38px;padding:0 15px;font-size:13.5px}
 body.m .title{font-size:16px}
-body.m .tab{flex:1;text-align:center;padding:10px}
+body.m .tfchip{min-height:34px;padding:0 12px;font-size:13px}
+/* 手机版来源 chip 改成单行横向滚动：7 个来源铺开要占 3~4 行，把作品列表挤到屏幕外 */
+body.m .srcfilter{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;
+                  scrollbar-width:none;padding-bottom:2px}
+body.m .srcfilter::-webkit-scrollbar{display:none}
+body.m .srcfilter .tfchip{flex:none}
+/* 「来源」两个字在 nowrap 行里会被压成两行（"来"/"源"），必须 nowrap */
+body.m .srcfilter .tf-label{flex:none;white-space:nowrap}
 body.m .selbox{width:22px;height:22px;margin-top:1px}
 body.m .rank{display:none}
 body.m .batchbar{position:fixed;left:0;right:0;bottom:0;top:auto;margin:0;border-radius:0;
@@ -281,7 +346,7 @@ body.m .seg button{font-size:12px}
 /* ---------- 打印 ---------- */
 @media print{
   body{background:#fff}
-  .batchbar,.filterbar,.tabs,.act,.tagmodal,.toast,.iconbtn,.sleepbtn{display:none !important}
+  .batchbar,.filterbar,.tagfilter,.act,.tagmodal,.toast,.iconbtn,.sleepbtn{display:none !important}
   /* 打印时没有"视口"，content-visibility:auto 的卡片可能整片不渲染、
      或者按 contain-intrinsic-size 的占位高度排版。全部强制可见。 */
   .card{content-visibility:visible !important;contain-intrinsic-size:auto;
@@ -294,7 +359,7 @@ body.m .seg button{font-size:12px}
    必须放在最后：与基础规则同特异性，靠"后出现"胜出。
    浅色主题下 --accent 是深蓝、白字没问题；深色主题下它是浅蓝，白字会掉到 1.9:1。 */
 @media (prefers-color-scheme: dark){
-  .tab.active,.tagmodal-foot button.primary{color:#0b1220}
+  .tfchip.on,.tagmodal-foot button.primary{color:#0b1220}
   .toast{background:#2b323c;color:#e6ebf2}
   .toast button{color:#8ab4f8}
 }

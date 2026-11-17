@@ -73,6 +73,22 @@ CREATE TABLE IF NOT EXISTS peer_picks (
     first_seen TEXT,
     PRIMARY KEY (peer_id, novel_id)
 );
+-- 离线客户端回传的幂等记录：手机断网时打的分/点击先排队，联网后重发。
+-- 网络抖动会让同一批 op 重发多次，op_id 主键保证"重复推送不重复生效"。
+CREATE TABLE IF NOT EXISTS sync_ops (
+    op_id      TEXT PRIMARY KEY,
+    kind       TEXT,
+    payload    TEXT,
+    result     TEXT,
+    applied_at TEXT
+);
+-- 🔖「稍后再看」的本地记录：真相在 pixiv 那边（marker），这里只记"我们成功标记过"。
+-- 报告 HTML 是静态文件，不记的话刷新一次按钮又变回未按下——而 pixiv 上其实早就标好了。
+-- 与 novels 表无关：marker 不改训练标签，所以不写 label（见 server.py 的 /api/read_later）。
+CREATE TABLE IF NOT EXISTS markers (
+    novel_id  INTEGER PRIMARY KEY,
+    marked_at TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_novels_label ON novels(label);
 """
 
@@ -118,6 +134,12 @@ def connect(db_path=None):
     if version < 8:
         _ensure_series_id_column(conn)
         conn.execute("PRAGMA user_version = 8")
+        conn.commit()
+    if version < 9:
+        # 语种规则收紧（标题假名规则 + 中文语种标签翻案）：老库里按旧规则
+        # 放进来的非中文候选要清掉，否则「新作采样」前排永远是那批 2010 年代的日文
+        _purge_non_chinese_candidates(conn)
+        conn.execute("PRAGMA user_version = 9")
         conn.commit()
     return conn
 
@@ -174,6 +196,55 @@ def _restore_unclicked_recommended_negatives(conn):
                  WHERE i.novel_id=n.novel_id AND i.clicked_at IS NOT NULL
              )"""
     )
+
+
+def _purge_non_chinese_candidates(conn):
+    """迁移 v9：清掉语种规则上线前混进候选池的非中文作品。
+
+    `collect.only_chinese` 只在**入库时**生效，规则上线前抓进来的行永远留在库里：
+    实测 new_recent 通道 1105 部候选里 195 部是日文（全部来自 2026-09-13 那次
+    首次全量抓取），它们分数高（老作品收藏多）又永远等不到点击，就长期霸占
+    「新作采样」榜单的前排。
+
+    删除范围收得很紧——只删**同时满足**下面三条的行：
+      · label IS NULL（用户从没表过态，删掉不损失任何训练信号）；
+      · 没有任何 clicked 曝光（点开过的作品有"用户确实见过"的证据，留着）；
+      · 按当前规则判为非中文。
+    已收藏（label=1）与已标注负样本一律不动——前者是显式正样本，后者虽不可靠
+    但已经进了训练集，删掉会让历史模型与库对不上。scores/impressions 的孤儿行
+    一起清掉，避免留下指向不存在作品的记录。
+    """
+    from .langfilter import is_chinese      # 局部导入：db 是底层，别在模块级拉 langfilter
+
+    # 老库可能缺 caption/tags 列（SCHEMA 是 CREATE TABLE IF NOT EXISTS，不会补列），
+    # 缺列时按空值参与判定——宁可少删，不能让迁移在启动时炸掉
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(novels)")}
+    cap = "n.caption" if "caption" in cols else "''"
+    tag = "n.tags" if "tags" in cols else "''"
+    rows = conn.execute(
+        f"""SELECT n.novel_id, n.title, {cap} AS caption, {tag} AS tags FROM novels n
+           WHERE n.label IS NULL
+             AND NOT EXISTS (
+                 SELECT 1 FROM impressions i
+                 WHERE i.novel_id = n.novel_id AND i.clicked_at IS NOT NULL
+             )"""
+    ).fetchall()
+    drop = []
+    for r in rows:
+        try:
+            tags = json.loads(r["tags"]) if r["tags"] else []
+        except (TypeError, ValueError):
+            tags = []
+        if not is_chinese({"title": r["title"], "caption": r["caption"], "tags": tags}):
+            drop.append(int(r["novel_id"]))
+    if not drop:
+        return
+    marks = ",".join("?" * len(drop))
+    conn.execute(f"DELETE FROM scores WHERE novel_id IN ({marks})", drop)
+    conn.execute(f"DELETE FROM impressions WHERE novel_id IN ({marks})", drop)
+    conn.execute(f"DELETE FROM novels WHERE novel_id IN ({marks})", drop)
+    print(f"[语言过滤] 清理 {len(drop)} 部历史残留的非中文候选"
+          f"（语种规则收紧前入库，明细见 data/skipped_lang.json 的历史记录）")
 
 
 def _restore_unclicked_new_negatives(conn):
@@ -363,6 +434,28 @@ def record_score(conn, novel_id, score, blocked_by):
             json.dumps(list(blocked_by or []), ensure_ascii=False), now_iso(),
         ),
     )
+
+
+def record_scores(conn, rows):
+    """批量写入评分（rows = [(novel_id, score, blocked_by)]），一次 executemany。
+
+    出报告时整池重算会命中几千部作品，逐条 record_score 等于把同一条 SQL 解析
+    几千遍（还有几千次 Python↔SQLite 往返）。批量版只解析一次语句，
+    参数在 Python 侧序列化好——语义与逐条调用完全相同（同为 INSERT OR REPLACE，
+    同一时间戳），返回写入条数。
+    """
+    rows = list(rows or [])
+    if not rows:
+        return 0
+    ts = now_iso()
+    conn.executemany(
+        "INSERT OR REPLACE INTO scores(novel_id, score, blocked, blocked_by, scored_at) "
+        "VALUES(?,?,?,?,?)",
+        [(int(nid), float(sc), 1 if bb else 0,
+          json.dumps(list(bb or []), ensure_ascii=False), ts)
+         for nid, sc, bb in rows],
+    )
+    return len(rows)
 
 
 def get_scored_ids(conn):
@@ -617,6 +710,54 @@ def restore_labels(conn, snapshots):
     return n
 
 
+# 报告页四档 → 库里的 label_source。record_feedback 写进去的四个来源，
+# 也是"用户显式打过标记"的唯一判据（收藏/老化转负都不是用户点的）。
+_VERDICT_BY_SOURCE = {
+    "explicit_like": "like",
+    "explicit_mid": "mid",
+    "explicit_dislike": "dislike",
+    "not_interested": "not_interested",
+}
+
+
+def explicit_marks(conn):
+    """返回 {novel_id: verdict}：报告页刷新后恢复「已标记」折叠状态用。
+
+    报告的 HTML 是**静态产物**，刷新时浏览器只是重读那份文件，而"已标记"以前只
+    活在 DOM 里——F5 一下，一百多部已经打过分的作品全部变回未标记，再点一次就是
+    重复打分（严重度只升不降，等于往训练集里塞脏样本）。真相在库里，所以由服务端
+    在每次 GET 页面时把当前状态注入。
+
+    只取用户显式点过的四档：explicit_like / explicit_mid / explicit_dislike /
+    not_interested。收藏（bookmarked）、老化转负（*_unbookmarked）、插件曝光
+    （title_skipped）都不是"点了按钮"的结果，不该在页面上显示成已标记。
+
+    本机实测这类行只有一百多条，整表返回几十 KB，省掉一次 HTML 解析。
+    """
+    sql = ("SELECT novel_id, label_source FROM novels WHERE label_source IN (%s)"
+           % ",".join("?" * len(_VERDICT_BY_SOURCE)))
+    out = {}
+    for row in conn.execute(sql, tuple(_VERDICT_BY_SOURCE)):
+        out[int(row["novel_id"])] = _VERDICT_BY_SOURCE[row["label_source"]]
+    return out
+
+
+def record_marker(conn, novel_id):
+    """记下"已经成功加入 pixiv 标记（🔖 稍后再看）"。
+
+    只用于报告页刷新后把 🔖 按钮恢复成按下态——marker 不改训练标签，
+    所以这里**不碰** novels.label（与 /api/read_later 的语义一致）。
+    """
+    conn.execute("INSERT OR REPLACE INTO markers(novel_id, marked_at) VALUES(?,?)",
+                 (int(novel_id), now_iso()))
+    conn.commit()
+
+
+def marker_ids(conn):
+    """已标记的作品 id 列表（报告页 🔖 按钮的初始状态）。"""
+    return [int(r["novel_id"]) for r in conn.execute("SELECT novel_id FROM markers")]
+
+
 def record_feedback_batch(conn, novel_ids, verdict):
     """批量打分（报告的勾选+批量操作）。返回处理数量。"""
     n = 0
@@ -659,12 +800,17 @@ def tags_of(conn, novel_ids):
     return out
 
 
-def record_impressions(conn, novel_ids):
-    """记录"推荐里看到过"（浏览器插件上报）。返回新记录数。"""
+def record_impressions(conn, novel_ids, at=None):
+    """记录"推荐里看到过"（浏览器插件上报）。返回新记录数。
+
+    at：事件**实际发生**的时间（ISO 字符串）。离线客户端排队回传时，点击/曝光
+    可能比到达服务器的时刻早几个小时甚至几天；按到达时间记会让老化窗口整体后移，
+    把"读过一周没收藏"的作品多留在候选池里一周。默认 None = 现在。
+    """
     ids = _valid_ids(novel_ids)
     if not ids:
         return 0
-    now = now_iso()
+    now = at or now_iso()
     existing = set()
     for i in range(0, len(ids), 900):  # 先查存量算"新记录"数，再整批 upsert
         chunk = ids[i:i + 900]
@@ -711,17 +857,21 @@ def age_impressions(conn, aging_days):
     return converted
 
 
-def record_click(conn, novel_id):
+def record_click(conn, novel_id, at=None):
     """记录"从报告点开链接去读"：比插件曝光（只看标题）更强的信号。
 
     写进 impressions 并标记 clicked；老化时据此转成 clicked_unbookmarked
     （读过未收藏），见 age_impressions。
+
+    at：点击**实际发生**的时间（离线客户端回传时带上排队时的时刻）。
+    老化窗口从点击时间起算，所以这里必须用原始时间而不是入库时间——
+    否则离线攒了三天的点击，会在回传那一刻重新开始计时。
     """
     try:
         nid = int(novel_id)
     except (TypeError, ValueError):
         return
-    now = now_iso()
+    now = at or now_iso()
     conn.execute(
         "INSERT INTO impressions(novel_id, clicked, clicked_at) VALUES(?,1,?) "
         "ON CONFLICT(novel_id) DO UPDATE SET clicked=1, "

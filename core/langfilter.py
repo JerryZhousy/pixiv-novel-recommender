@@ -14,12 +14,25 @@
 
   - 标题+简介里没有任何汉字和假名 → 英文/韩文等其它语言，丢弃
     （标题简介全空、无法判定的保留——正常作品必有标题，这条只为防御异常数据）；
+  - 标题里平假名 ≥ 2 个 → 日文，丢弃；标题里平假名与片假名同时出现 → 日文，丢弃；
   - 平假名占比 ≥ 0.25 → 日文，丢弃；
   - 片假名为主（假名合计占比 ≥ 0.5，如纯片假名标题）→ 非中文，丢弃；
+  - 标签里有明确的中文标记（中文 / 中国語 / Chinese…）→ 直接判为中文，
+    压过上面所有假名规则；
   - 字数已知且低于 min_text_length，且**不属于任何系列** → 短篇，丢弃；
   - 其余 → 保留。
 
-判定不用标签——中文同人也常挂日文系列标签，标签语言不代表作品语言。
+**标题假名规则**（`_title_looks_japanese`）：比例规则要求分母够大，而新作采样里
+大量作品的简介是空的（实测 new_recent 通道 22% 没有简介），只剩一个短标题——
+日文标题常是「漢語」堆叠（「人間牧場・慧音の一日」「あるTS兵の誕生」），
+按比例算平假名占比只有 0.1~0.2，会被当成中文放进来。中文标题几乎不含平假名
+（已收藏的 5605 部里 93.9% 一个平假名都没有），所以只要标题里出现 ≥2 个平假名，
+或平假名与片假名同时出现，就可以判为日文，与简介长度无关。
+
+判定不用标签——中文同人也常挂日文系列标签，标签语言不代表作品语言。**唯一例外**
+是中文社区自己打的语种标记（`中文` / `中国語` / `Chinese` 等，见 `_CN_TAG_MARKERS`）：
+它只在"判为日文"之后用来**翻案**，不会把中文判成日文——中文作者爱用日文原题
+（「甘い甘いキス100％」），但会挂 `中文` 标签，这类作品不能被假名规则误杀。
 已收藏的作品无条件保留（keep_novel）：收藏是用户自己的显式正样本，语言与字数无关；
 各采集通道里已收藏的作品同样保留，避免破坏「收藏=正样本」的标签语义。
 
@@ -43,6 +56,14 @@ _HAN_RE = re.compile(
 _HIRAGANA_RATIO_JP = 0.25
 # 假名（平+片）合计占比达到该值判为非中文（纯片假名标题/外来语标题等）
 _KANA_RATIO_FOREIGN = 0.5
+# 标题里平假名达到该个数即判日文。中文标题基本不含平假名，取 2 是给
+# 「鬼滅の刃」「東京の……」这类**引用日文原名**留出 1 个的余量
+_TITLE_HIRAGANA_JP = 2
+# 中文社区自己打的语种标记：命中即翻案（只在"已判日文"之后使用，见 is_chinese）
+_CN_TAG_MARKERS = frozenset({
+    "中文", "中国语", "中國語", "中国語", "Chinese", "chinese",
+    "中文小说", "中文小說", "中文同人", "中文原創", "中文原创",
+})
 
 
 def _text_length(n):
@@ -53,8 +74,37 @@ def _text_length(n):
         return 0
 
 
+def _has_cn_tag(n):
+    """作品标签里是否有中文社区的语种标记（`中文` / `中国語` / `Chinese`…）。
+
+    兼容两种形态：App-API 的 `[{"name": ...}, ...]` 与库内已拆好的字符串列表。
+    """
+    for t in (n.get("tags") or ()):
+        name = t.get("name") if isinstance(t, dict) else t
+        if name and str(name).strip() in _CN_TAG_MARKERS:
+            return True
+    return False
+
+
+def _title_looks_japanese(title):
+    """标题假名规则：中文标题几乎不含平假名，日文标题即使全是漢語也会带送假名/助词。
+
+    返回 True 表示**标题本身已足以判为日文**（不看简介、不看比例）。
+    只判"是日文"，判不了"是中文"——没过这条的仍交给比例规则。
+    """
+    hira = len(_HIRAGANA_RE.findall(title))
+    if hira >= _TITLE_HIRAGANA_JP:
+        return True
+    # 平假名与片假名同时出现：中文标题里几乎不会两种假名并存
+    return hira >= 1 and bool(_KATAKANA_RE.search(title))
+
+
 def is_chinese(n):
-    """按标题+简介判定是否中文作品。n 为 App-API 风格 dict（含 title/caption）。"""
+    """按标题+简介（+ 中文语种标签）判定是否中文作品。
+
+    n 为 App-API 风格 dict（含 title/caption/tags），也接受库里读出来的行。
+    顺序：中文语种标签翻案 → 标题假名规则 → 比例规则（标题+简介）。
+    """
     title = str(n.get("title") or "")
     caption = str(n.get("caption") or "")
     text = f"{title}\n{caption}"
@@ -65,11 +115,34 @@ def is_chinese(n):
     if cjk == 0:
         # 无汉字假名：有实际内容视为英文/韩文等外文；全空则无法判定，保留
         return not (title.strip() or caption.strip())
+    jp = (hira / cjk >= _HIRAGANA_RATIO_JP          # 平假名密布：日文正文
+          or (hira + kata) / cjk >= _KANA_RATIO_FOREIGN  # 片假名为主：日文/外来语
+          or _title_looks_japanese(title))          # 短标题、简介为空时的兜底
+    if not jp:
+        return True
+    # 已判日文，但作品自己挂了中文语种标签：作者用日文原题、正文是中文，翻案
+    return _has_cn_tag(n)
+
+
+def _lang_reason(n):
+    """语言丢弃分支的说明（与 is_chinese 的各条丢弃分支一一对应）。"""
+    title = str(n.get("title") or "")
+    caption = str(n.get("caption") or "")
+    text = f"{title}\n{caption}"
+    hira = len(_HIRAGANA_RE.findall(text))
+    kata = len(_KATAKANA_RE.findall(text))
+    han = len(_HAN_RE.findall(text))
+    cjk = hira + kata + han
+    if cjk == 0:
+        return "无汉字假名（英文/韩文等）"
     if hira / cjk >= _HIRAGANA_RATIO_JP:
-        return False  # 平假名密布：日文正文
+        return f"平假名占比 {hira / cjk:.2f} ≥ {_HIRAGANA_RATIO_JP}"
     if (hira + kata) / cjk >= _KANA_RATIO_FOREIGN:
-        return False  # 片假名为主：日文标题/外来语标题等
-    return True
+        return f"假名合计占比 {(hira + kata) / cjk:.2f} ≥ {_KANA_RATIO_FOREIGN}"
+    th = len(_HIRAGANA_RE.findall(title))
+    if th >= _TITLE_HIRAGANA_JP:
+        return f"标题含 {th} 个平假名（≥{_TITLE_HIRAGANA_JP}）"
+    return "标题平假名与片假名混用"
 
 
 def keep_novel(n, only_chinese=True, min_text_length=0, min_text_length_series=0):
@@ -95,22 +168,6 @@ def keep_novel(n, only_chinese=True, min_text_length=0, min_text_length_series=0
         elif min_text_length and tl < min_text_length:
             return False
     return True
-
-
-def _lang_reason(n):
-    """语言丢弃分支的说明（与 is_chinese 的三条丢弃分支一一对应）。"""
-    title = str(n.get("title") or "")
-    caption = str(n.get("caption") or "")
-    text = f"{title}\n{caption}"
-    hira = len(_HIRAGANA_RE.findall(text))
-    kata = len(_KATAKANA_RE.findall(text))
-    han = len(_HAN_RE.findall(text))
-    cjk = hira + kata + han
-    if cjk == 0:
-        return "无汉字假名（英文/韩文等）"
-    if hira / cjk >= _HIRAGANA_RATIO_JP:
-        return f"平假名占比 {hira / cjk:.2f} ≥ {_HIRAGANA_RATIO_JP}"
-    return f"假名合计占比 {(hira + kata) / cjk:.2f} ≥ {_KANA_RATIO_FOREIGN}"
 
 
 def skip_reason(n, only_chinese=True, min_text_length=0, min_text_length_series=0):

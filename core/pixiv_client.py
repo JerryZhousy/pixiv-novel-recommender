@@ -41,6 +41,27 @@ def _offset_cursor():
     return cursor
 
 
+def _error_of(res):
+    """取出 pixivpy 响应里的 error 字段（没有则 None）。
+
+    pixivpy 不抛异常，把限流/404 当成正常返回值：
+        JsonDict({'error': {'message': 'Rate Limit', 'reason': '', ...}})
+    所以调用方必须自己看这个字段，否则限流会被误判成"这部作品没有系列"。
+    """
+    if not isinstance(res, dict):
+        return None
+    err = res.get("error")
+    return err if isinstance(err, dict) else None
+
+
+def _is_rate_limited(res):
+    err = _error_of(res)
+    if not err:
+        return False
+    msg = f"{err.get('message') or ''} {err.get('reason') or ''}".lower()
+    return "rate" in msg and "limit" in msg
+
+
 class PixivClient:
     def __init__(self, cfg, run_id=""):
         self.api = AppPixivAPI()
@@ -52,6 +73,8 @@ class PixivClient:
             self.api.requests.proxies = {"http": proxy, "https": proxy}
         self.delay = (float(cfg.get("request_delay_min", 1.0)),
                       float(cfg.get("request_delay_max", 2.0)))
+        # 限流退避的起始秒数（每次失败翻倍，见 _call）。测试里设 0 免得白等
+        self.retry_base_delay = float(cfg.get("retry_base_delay") or 8.0)
         self.refresh_token = (cfg.get("refresh_token") or "").strip()
         self.user_id = int(cfg.get("user_id") or 0)
         # 中文过滤开关（collect.only_chinese，默认开）：抓取通道只保留中文，
@@ -90,6 +113,44 @@ class PixivClient:
 
     def _wait(self):
         time.sleep(random.uniform(*self.delay))
+
+    def _call(self, fn, *args, attempts=3, base_delay=None, **kwargs):
+        """调一次接口，把「限流」当成可重试的错误，其它错误直接返回 None。
+
+        为什么需要这层：pixivpy 遇到 Rate Limit / 404 不抛异常，而是返回
+        `{'error': {...}}`。出报告时解析系列第一章会连续调上百次接口，中途一旦
+        被限流，后面每一次都"成功返回一个没有数据的响应"——如果调用方只看字段
+        缺失，就会把限流误判成"这部作品没有系列"，然后静默丢掉整批解析结果
+        （实测 152 部系列里有 21 部这样被漏掉）。
+
+        退避策略：8s → 16s → 32s（`retry_base_delay` 可调），最多 3 次；仍然限流就返回
+        None 并打一行警告（宁可这次少解析几个系列，也不要整份报告卡死）。非限流的
+        error（作品已删除、无权限等）重试没用，直接返回 None。
+        """
+        delay = self.retry_base_delay if base_delay is None else base_delay
+        for i in range(attempts):
+            last = i == attempts - 1
+            try:
+                res = fn(*args, **kwargs)
+            except Exception as e:
+                if last:
+                    print(f"[警告] 接口调用失败（{fn.__name__} {args}）：{e}")
+                    return None
+                time.sleep(delay)
+                delay *= 2
+                continue
+            if _is_rate_limited(res):
+                if last:
+                    print(f"[警告] 接口持续限流（{fn.__name__} {args}），"
+                          f"本次跳过；下次运行会继续解析")
+                    return None
+                time.sleep(delay)
+                delay *= 2
+                continue
+            if _error_of(res):
+                return None
+            return res
+        return None
 
     def bookmarks(self, user_id, restrict="public", max_pages=2000):
         """迭代指定公开/私密收藏的小说（带去重、页数上限与停滞保护）。
@@ -175,7 +236,12 @@ class PixivClient:
                 if not next_qs:
                     break
             else:
-                next_qs = None
+                # 既没有 next_url、也没有游标：再发一次**完全相同**的请求只会拿回
+                # 同一页（fresh=0），除了多花 1~2 秒限速和一次接口往返没有任何
+                # 信息量。以前靠"连续空页兜底"重发两次，订阅通道 24 个标签
+                # （每个都只够一页）就这样白烧了近半分钟。真正的"空页但有
+                # next_url"抖动由上面的 next_url 分支处理，不受影响。
+                break
         if skipped_lang:
             print(f"[语言过滤] 本次跳过 {skipped_lang} 部非中文作品（collect.only_chinese），"
                   f"明细见 data/{SKIP_FILENAME}")
@@ -287,15 +353,9 @@ class PixivClient:
         novel_series_detail.content_count，不必自己翻页找第一章。
         返回 {"first_novel_id", "first_title", "chapter_count"}。
         """
-        try:
-            res = self.api.novel_series(series_id)
-        except Exception as e:
-            self._wait()
-            try:
-                res = self.api.novel_series(series_id)
-            except Exception as e2:
-                print(f"[警告] 拉取系列 {series_id} 的第一章失败：{e} / {e2}")
-                return None
+        res = self._call(self.api.novel_series, series_id)
+        if res is None:
+            return None
         first = getattr(res, "novel_series_first_novel", None) or {}
         detail = getattr(res, "novel_series_detail", None) or {}
         try:
@@ -315,9 +375,8 @@ class PixivClient:
 
         老库的 novels.series_id 是后加的列，历史行为 NULL；出报告时按需补一次。
         """
-        try:
-            res = self.api.novel_detail(novel_id)
-        except Exception:
+        res = self._call(self.api.novel_detail, novel_id)
+        if res is None:
             return None
         series = (getattr(res, "novel", None) or {}).get("series") or {}
         try:

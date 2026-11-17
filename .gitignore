@@ -1,9 +1,16 @@
 # 凭据与本地数据，切勿提交
 config.yaml
-data/
+/data/
 
-# 语言过滤跳过明细（本地人工复核用，已在 data/ 内，显式声明防 data/ 规则日后收窄）
-data/skipped_lang.json
+# 本地数据导出与临时榜单
+bookmark_rankings.csv
+bookmark_rankings.md
+
+# 酒馆角色卡与预设（独立资产，非本仓库代码）
+/cards/
+
+# 语言过滤跳过明细（本地人工复核用，已在 /data/ 内，显式声明防 /data/ 规则日后收窄）
+/data/skipped_lang.json
 
 __pycache__/
 *.pyc
@@ -13,3 +20,12 @@ __pycache__/
 .zcode/
 # AI 助手的工作状态（记忆日志、scratch 脚本、界面评审截图），非仓库内容
 .workbuddy-ai/
+
+# 安卓客户端构建产物（android/ 源码要提交，产物与本机 SDK 路径不提交）
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/.kotlin/
+*.apk

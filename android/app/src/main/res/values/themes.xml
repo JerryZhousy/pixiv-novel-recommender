@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 只用 Compose，XML 主题只负责启动窗口的底色与状态栏字形，
+         真正的配色在 ui/Theme.kt 里（与网页报告的 token 对齐）。 -->
+    <style name="Theme.Pnr" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFF4F6F9</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

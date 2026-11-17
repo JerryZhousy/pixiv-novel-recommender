@@ -16,12 +16,20 @@ description: 诊断和调优 Pixiv 小说推荐器的模型质量：解读 train
 1. **时间切分（主指标）**：较早约 80% 训练、较晚 20% 留出，算 AUC / P@10 /
    NDCG@10——模拟"模型对新作品的排序能力"。留出集正样本数（`n_pos_eval`）太小时
    数字抖动大，先积累数据再下结论。
-2. **仅元数据基线 / 质量塔**：只用字数/热度/系列特征跑同样评估。它代表
+2. **顶部指标（`[评估·顶部]` 行）**：`top-10 负样本率` 是"前几名对不对口"的
+   **直接**度量，越低越好，要和同行的**基线负样本率**比。两套口径：
+   `留出集`（被回溯负样本主导，只看趋势）与 `候选池口径`（主口径，排除回溯负样本
+   和 `bookmark_public`，基线约 91%）。附带 `👎 率` = top-k 里你显式点过不喜欢的
+   比例，这是唯一直接对应"我不喜欢"的信号。
+   **AUC 回答不了这个问题**：前 10 名错 6 个，AUC 照样可以很高。
+3. **仅元数据基线 / 质量塔**：只用字数/热度/系列特征跑同样评估。它代表
    "不学口味能到多少"，是判断口味特征是否有效的参照。
-3. **两塔对比（`train.model: two_tower`）**：`taste_gain = 融合 AUC − 质量塔 AUC`
+4. **两塔对比（`train.model: two_tower`）**：`taste_gain = 融合 AUC − 质量塔 AUC`
    是口味特征的净增益。**融合 ≤ 质量塔时 train.py 自动回退单模型**——这是设计好的
    防御行为（不留"复杂但无增益"的模型），不是 bug，不要试图"修"它。
-4. **随机 CV AUC（仅参考）**：随机混合切分下时间/热度捷径会抬高数字，永远不要
+5. **融合参数扫描**：`taste_weight × logit_cap` 表，只重算融合层不重训两塔。
+   选参看 top-10/20/50 是否**同向**变好；多个切点同向才写进配置。
+6. **随机 CV AUC（仅参考）**：随机混合切分下时间/热度捷径会抬高数字，永远不要
    拿它证明"模型变好了"。
 
 ## 第二步：按症状走决策树
@@ -52,11 +60,24 @@ description: 诊断和调优 Pixiv 小说推荐器的模型质量：解读 train
 
 ### 症状 C：报告推荐"感觉不准"但指标正常
 
-先区分是排序问题还是覆盖问题：
+先看 `[评估·顶部]` 的**候选池口径 top-10 负样本率**：这是"前几名是不是我不喜欢的"
+唯一直接度量。若它接近基线（91%），说明头部没生效；若已明显低于基线（如 40~50%），
+剩下的差距属于"候选池本身供给差"或"你只看了更靠后的位置"，不是排序问题。
 
+再看是排序问题还是覆盖问题：
+
+- 前几名总是"标签堆满但不合口味" → 口味塔 logit 过度外推。检查
+  `train.two_tower.logit_cap`（默认 2.5）：关掉它会退化成旧行为，截得太狠
+  （1.5）反而更差（排序会掉回校准很差的质量塔）。调参用「融合参数扫描」表，
+  按 top-10/20/50 同向变好来选
+- 前几名全是"最热门但不对口" → 说明质量塔在主导，此时提高
+  `taste_weight`（0.8→1.0/1.2）并配合 `logit_cap` 一起试（两者耦合，
+  单独调 b 几乎没收益）
 - 同质化刷屏 → 调 `recommend.diversity` / `mmr_lambda` / `max_per_author`（不用重训）
 - 喜欢的稀少题材排不上来 → 用 `tune_boost.py` 或手写 `recommend.boost_tags`
-  （赔率乘数，只加分不减分；不需要重训）
+  （赔率乘数：>1 加分、<1 减分；不需要重训）
+- 某个题材看着就烦、但不想一刀切屏蔽 → `recommend.boost_tags: {"标签": 0.4}`
+  降权（比 `blocked_tags` 温和，该标签下的好作品仍排得回来；倍率必须 >0）
 - 不想看的内容常出现 → 加 `recommend.blocked_tags`（不需要重训）；想让模型也学进去
   则开 `recommend.blocked_tags_as_negatives: true`（需要重训）
 - 整体分数段不对 → 检查模型 meta 里的 `trained_at` 是否太旧（status.py 可见），
@@ -76,7 +97,7 @@ description: 诊断和调优 Pixiv 小说推荐器的模型质量：解读 train
 | 改什么 | 生效条件 |
 |---|---|
 | `recommend.blocked_tags` / `boost_tags` / `min_score` / `diversity` / 订阅标签 | 只影响之后的报告，**不需要重训** |
-| `train.negative_weights` / `train.model` / `caption_features` / `top_authors` / `logreg_c` / `pref_smoothing_*` / `two_tower.taste_weight` | 需要 `python train.py` |
+| `train.negative_weights` / `train.model` / `caption_features` / `top_authors` / `logreg_c` / `pref_smoothing_*` / `two_tower.taste_weight` / `two_tower.logit_cap` | 需要 `python train.py` |
 | `collect.*`（老化窗口、negative_ratio、only_chinese 等） | 需要重新 `collect_data.py`；只影响之后采集/转负，不追溯清理已入库数据 |
 
 ## 权重与标签语义

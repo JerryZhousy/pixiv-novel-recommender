@@ -53,6 +53,67 @@ def ndcg_at_k(y_true, scores, k=10):
     return dcg / idcg
 
 
+def top_k_neg_rate(y_true, scores, k=10):
+    """top-k 里**负样本的占比**（越低越好）。
+
+    这是 AUC 回答不了的那个问题："报告前几名我到底喜不喜欢"。
+    AUC 是整条榜单的全局排序质量，前 10 名错了 6 个也可能 AUC 很高；
+    实际使用中你只看得到前几名，所以顶部正确率必须单独度量。
+
+    注意要与同一子集的**基线负样本率**（1 - 正样本占比）对比才有意义：
+    top-10 负样本率 30% 而基线 70%，说明排序在顶部是有效的；两者接近说明
+    顶部只是随机抽签（这正是"前几名总是不喜欢"的定量形态）。
+    """
+    k = min(k, len(y_true))
+    if k == 0:
+        return None
+    idx = np.argsort(-scores)[:k]
+    return float(1.0 - np.asarray(y_true)[idx].mean())
+
+
+def _topk_block(y_true, scores, k, y_raw=None):
+    """一组样本上的顶部指标集合；样本太少或只有一类时各项返回 None。
+
+    y_raw（原始标签 1/0/-1）给了就再算一项"👎 率"：你**显式点过不喜欢**的作品
+    出现在 top-k 里的比例。它是这套指标里唯一直接对应"我不喜欢"的信号，
+    因为 0 只代表"没收藏"，可能是没看到、没时间看，而不是讨厌。
+    """
+    y_true = np.asarray(y_true)
+    out = {"n": int(len(y_true)), "n_pos": int(y_true.sum()),
+           "p_at_k": None, "ndcg_at_k": None,
+           "neg_rate_at_k": None, "base_neg_rate": None,
+           "dislike_rate_at_k": None, "base_dislike_rate": None}
+    if y_raw is not None:
+        y_raw = np.asarray(y_raw)
+        out["n_dislike"] = int((y_raw == -1).sum())
+        if len(y_raw):
+            out["base_dislike_rate"] = float((y_raw == -1).mean())
+    if len(y_true) < 2 or len(np.unique(y_true)) < 2:
+        return out
+    idx = np.argsort(-np.asarray(scores))[:min(k, len(y_true))]
+    out["p_at_k"] = precision_at_k(y_true, scores, k)
+    out["ndcg_at_k"] = ndcg_at_k(y_true, scores, k)
+    out["neg_rate_at_k"] = top_k_neg_rate(y_true, scores, k)
+    out["base_neg_rate"] = float(1.0 - y_true.mean())
+    if y_raw is not None and len(y_raw):
+        out["dislike_rate_at_k"] = float((y_raw[idx] == -1).mean())
+    return out
+
+
+def _fmt_topk(block, label, k):
+    """把 _topk_block 的结果格式化成一行；指标缺失时返回 None。"""
+    if not block or block.get("neg_rate_at_k") is None:
+        return None
+    s = (f"{label} top-{k} 负样本率 {block['neg_rate_at_k']:.0%}"
+         f"（基线 {block['base_neg_rate']:.0%}）"
+         f"｜ P@{k} {block['p_at_k']:.0%}")
+    if block.get("dislike_rate_at_k") is not None:
+        s += (f"｜ 👎 {block['dislike_rate_at_k']:.0%}"
+              f"（基线 {block['base_dislike_rate']:.0%}）")
+    s += f"｜ NDCG@{k} {block['ndcg_at_k']:.3f}"
+    return s
+
+
 def high_value_tag_candidates(rows, min_pos=2, min_total=5, pseudo=5.0, top=15):
     """统计每个标签的"含该标签作品的收藏率"（贝叶斯平滑，防小样本虚高）。
 
@@ -104,21 +165,64 @@ def _sigmoid(z):
     return 1.0 / (1.0 + np.exp(-z))
 
 
-def _combine_logits(lq, lt, a, b, c):
+def _combine_logits(lq, lt, a, b, c, logit_cap=0.0):
+    """融合层：a·logit(p_质量) + b·logit(p_口味) + c。
+
+    logit_cap > 0 时把**两塔各自的 logit 截断在上限**（"边际收益递减"）。
+    为什么需要——本机实测（23k 样本、时间切分留出集）：
+
+      · 质量塔 logit 全为负（p95 −0.96、max +0.87），截断它没有任何作用；
+      · 口味塔 logit 标准差 2.0、最高到 +6.6（p_口味 0.999），而它只是一个
+        标签 TF-IDF 的线性模型——标签越多系数越累加，分数就越极端，这个置信度
+        没有校准意义。榜首因此被"标签堆满的作品"垄断，而那批作品的极端分数
+        与真实收藏行为是**反相关**的。
+
+    截断后"已经很对口"再加分不再有效，同一档内由质量塔与其余信号决定排序。
+    2.0 ≈ p 0.88，是 5 个时间切点上 top-10/20/50 负样本率同时最优的取值。
+    0 = 不截断（旧行为）。
+    """
+    lq = np.asarray(lq, dtype=float)
+    lt = np.asarray(lt, dtype=float)
+    if logit_cap and float(logit_cap) > 0:
+        cap = float(logit_cap)
+        lq = np.minimum(lq, cap)
+        lt = np.minimum(lt, cap)
     return a * lq + b * lt + c
+
+
+def _exposure_mask(rows, ev_idx):
+    """留出集里"非回溯负样本"子集的布尔掩码（与真实推荐场景对齐）。
+
+    时间切分留出集被「关注作者旧作回溯」的负样本主导（上万条），这类作品是
+    "作者你关注、但旧作长期没收"——与推荐流里"新作是否要读"的分布并不相同。
+    只看留出集里非 follow_backfill 的部分，更接近"给新作重排"的实际任务。
+    """
+    src = np.array([(rows[i].get("label_source") or "") for i in ev_idx])
+    return np.array([not s.startswith("follow_backfill") for s in src])
+
+
+def _pool_mask(rows, ev_idx):
+    """"候选池口径"的掩码——顶部指标的主口径，最接近报告里真实的候选池。
+
+    在 _exposure_mask 基础上再排除 `bookmark_public`：那是你在 Pixiv 上自己逛到
+    再收藏的，不是"推给你、由你判断"的候选。把它算进池子会让基线正样本率虚高
+    （实测 677/1459），top-10 直接饱和成 0% 负样本率——指标再也区分不出好坏。
+
+    排除后剩下的是"推给你 → 你收藏/点开/跳过/👎"的真实分布，基线负样本率约 92%，
+    这才是"前 10 名里有几个我确实不要"的可度量版本。
+    """
+    src = np.array([(rows[i].get("label_source") or "") for i in ev_idx])
+    return np.array([not s.startswith("follow_backfill") and s != "bookmark_public"
+                     for s in src])
 
 
 def _exposure_auc(rows, ev_idx, y_bin, proba):
     """留出集里"非回溯负样本"子集的 AUC（与真实推荐场景对齐的诊断指标）。
 
-    时间切分留出集被「关注作者旧作回溯」的负样本主导（上万条），这类作品是
-    "作者你关注、但旧作长期没收"——与推荐流里"新作是否要读"的分布并不相同。
-    只看留出集里非 follow_backfill 的部分，更接近"给新作重排"的实际任务。
     子集里只有一类样本时返回 None。
     """
     from sklearn.metrics import roc_auc_score
-    src = np.array([(rows[i].get("label_source") or "") for i in ev_idx])
-    m = np.array([not s.startswith("follow_backfill") for s in src])
+    m = _exposure_mask(rows, ev_idx)
     if m.sum() < 10 or len(np.unique(y_bin[ev_idx][m])) < 2:
         return None
     return float(roc_auc_score(y_bin[ev_idx][m], np.asarray(proba)[m]))
@@ -152,14 +256,21 @@ def temporal_eval(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10, numeric_only
     proba = pipe.predict_proba(X.iloc[ev_idx])[:, 1]
 
     cutoff = datetime.fromtimestamp(times[ev_idx[0]])
+    y_ev = y_bin[ev_idx]
+    y_raw_ev = np.array([rows[i].get("label") for i in ev_idx])
+    p = _pool_mask(rows, ev_idx)
     return {
-        "auc": float(roc_auc_score(y_bin[ev_idx], proba)),
+        "auc": float(roc_auc_score(y_ev, proba)),
         "auc_exposure": _exposure_auc(rows, ev_idx, y_bin, proba),
-        "p_at_k": precision_at_k(y_bin[ev_idx], proba, k),
-        "ndcg_at_k": ndcg_at_k(y_bin[ev_idx], proba, k),
+        "p_at_k": precision_at_k(y_ev, proba, k),
+        "ndcg_at_k": ndcg_at_k(y_ev, proba, k),
+        # 顶部指标：全留出集 / 候选池口径（主口径，见 _pool_mask）
+        "topk": _topk_block(y_ev, proba, k, y_raw_ev),
+        "topk_pool": (_topk_block(y_ev[p], np.asarray(proba)[p], k, y_raw_ev[p])
+                      if p.sum() >= 10 else None),
         "cutoff": cutoff.strftime("%Y-%m-%d"),
         "n_eval": int(len(ev_idx)),
-        "n_pos_eval": int(y_bin[ev_idx].sum()),
+        "n_pos_eval": int(y_ev.sum()),
     }
 
 
@@ -171,10 +282,13 @@ def _fit_combiner(p_q, p_t, y, w, tcfg):
     漂移误导。故 fixed_fallback=true（默认）时一律用固定权重；想用学习组合器
     （权重裁剪为非负）可设 fixed_fallback: false。
 
-    taste_weight 为什么不是 1.0（等权）：口味塔变强之后（加入偏好率特征），
-    等权会过度信任它的噪声。三个时间切点实测，b≈0.5 的融合 AUC 稳定高于 b=1
-    （0.787 vs 0.777 @80%；0.823 vs 0.807 @90%）。b 越小越偏向"热度/质量塔"，
-    调大则更看重个人口味。
+    taste_weight 为什么默认 0.8 而不是 0.5：早期默认 0.5 是按**全局 AUC** 选的
+    （0.787 vs 0.777 @80%；0.823 vs 0.807 @90%）。但 AUC 衡量整条榜单，而实际
+    使用中只看得到前几名。按「顶部指标」（候选池 top-k 负样本率）重新选参，
+    配合 logit_cap=2.5 时 b=0.8 在 5 个时间切点上 top-10 全部优于旧默认
+    （56% → 42%）、top-50 也全部更好（74% → 61%），代价是 AUC 掉约 0.01。
+    两个旋钮是耦合的：b 单独调高（不截断）几乎没有收益，必须配合 logit_cap。
+    改动这两项请用 train.py 打印的「融合参数扫描」表，不要只看 AUC。
     """
     from sklearn.linear_model import LogisticRegression
     from sklearn.metrics import roc_auc_score
@@ -182,18 +296,23 @@ def _fit_combiner(p_q, p_t, y, w, tcfg):
     two = tcfg.get("two_tower") or {}
     C = float(two.get("combiner_c", 1.0))
     tw = float(two.get("taste_weight", 0.5))
+    cap = float(two.get("logit_cap", 0.0) or 0.0)
     lq, lt = _logit(p_q), _logit(p_t)
     fixed = (1.0, tw, 0.0)
-    fixed_auc = float(roc_auc_score(y, _combine_logits(lq, lt, *fixed)))
+    fixed_auc = float(roc_auc_score(y, _combine_logits(lq, lt, *fixed, logit_cap=cap)))
     if bool(two.get("fixed_fallback", True)) or len(np.unique(y)) < 2:
         return fixed[0], fixed[1], fixed[2], "fixed", fixed_auc
 
+    # 学习组合器：截断在拟合前施加（否则学到的 a/b 会把截断"放大回去"）
+    lq_c, lt_c = lq, lt
+    if cap > 0:
+        lq_c, lt_c = np.minimum(lq, cap), np.minimum(lt, cap)
     lr = LogisticRegression(C=C, max_iter=1000)
-    lr.fit(np.column_stack([lq, lt]), y, sample_weight=w)
+    lr.fit(np.column_stack([lq_c, lt_c]), y, sample_weight=w)
     a = max(0.0, float(lr.coef_[0][0]))
     b = max(0.0, float(lr.coef_[0][1]))
     c = float(lr.intercept_[0])
-    lr_auc = float(roc_auc_score(y, _combine_logits(lq, lt, a, b, c)))
+    lr_auc = float(roc_auc_score(y, _combine_logits(lq, lt, a, b, c, logit_cap=cap)))
     return a, b, c, "lr", lr_auc
 
 
@@ -211,14 +330,13 @@ def _oof_tower_probs(pipeline, X, y_bin, w, n_splits):
     return oof
 
 
-def temporal_eval_two_tower(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10):
-    """时间切分评估两塔：质量塔 / 口味塔 / 融合 / 固定融合 的 AUC 对比。
+def _temporal_towers(rows, tcfg, y_bin, times, w, eval_frac=0.2):
+    """时间切分下"训练段拟合两塔、留出段预测"的一次完整计算。
 
-    两塔 OOF 用同一套折划分；top_authors / series_likes 只从训练段算。
+    抽出来供 temporal_eval_two_tower 与 sweep_fusion 共用：融合参数扫描需要
+    同一组 q_ev / t_ev，重训两塔会让扫描变得没必要地贵。
+    返回 dict（含 tr_idx / ev_idx / X / q_ev / t_ev / 两塔管道），无法切分时 None。
     """
-    from sklearn.base import clone
-    from sklearn.metrics import roc_auc_score
-
     tr_idx, ev_idx = _temporal_split(times, eval_frac)
     if len(ev_idx) < 10 or len(np.unique(y_bin[tr_idx])) < 2 \
             or len(np.unique(y_bin[ev_idx])) < 2:
@@ -233,44 +351,191 @@ def temporal_eval_two_tower(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10):
 
     quality = features.build_pipeline(tcfg, numeric_only=True)
     taste = features.build_pipeline(tcfg, taste_only=True)
+    y_tr, w_tr = y_bin[tr_idx], w[tr_idx]
+    quality.fit(X.iloc[tr_idx], y_tr, clf__sample_weight=w_tr)
+    taste.fit(X.iloc[tr_idx], y_tr, clf__sample_weight=w_tr)
+    return {
+        "tr_idx": tr_idx, "ev_idx": ev_idx, "X": X,
+        "quality": quality, "taste": taste,
+        "q_ev": quality.predict_proba(X.iloc[ev_idx])[:, 1],
+        "t_ev": taste.predict_proba(X.iloc[ev_idx])[:, 1],
+    }
+
+
+def sweep_fusion(rows, ev_idx, y_bin, q_ev, t_ev, k=10,
+                 taste_weights=(0.5, 0.6, 0.8, 1.0),
+                 caps=(0.0, 1.5, 2.0, 2.5, 3.0)):
+    """在留出集上扫融合参数（**不重训两塔**，只重算融合层）。
+
+    扫两个旋钮：b（taste_weight，口味塔权重）与 logit_cap（两塔 logit 上限）。
+    a 固定 1.0、c 固定 0，与部署时的固定权重融合完全一致，所以这张表里的
+    top-k 负样本率就是"改完配置后报告前几名会变成什么样"的直接预测。
+
+    口径是**候选池子集**（_pool_mask），排序依据 top-k 负样本率（越低越好）。
+    同时给出 k=10/20/50：k 越大越稳定，k=10 的 1 部之差就是 10 个百分点，
+    所以选参要看多个 k 是否同向，别只盯 top-10 那一个数。
+    """
+    from sklearn.metrics import roc_auc_score
+
+    m = _pool_mask(rows, ev_idx)
+    y_ev = np.asarray(y_bin)[ev_idx]
+    lq, lt = _logit(q_ev), _logit(t_ev)
+    y_p = y_ev[m]
+    lq_p, lt_p = lq[m], lt[m]
+    out = []
+    for b in taste_weights:
+        for cap in caps:
+            blend_p = _sigmoid(_combine_logits(lq_p, lt_p, 1.0, b, 0.0, cap))
+            blend_all = _sigmoid(_combine_logits(lq, lt, 1.0, b, 0.0, cap))
+            row = {
+                "taste_weight": float(b), "logit_cap": float(cap),
+                "auc": float(roc_auc_score(y_ev, blend_all)),
+                "n_pool": int(m.sum()),
+            }
+            for kk in (10, 20, 50):
+                row[f"neg_rate_at_{kk}"] = (top_k_neg_rate(y_p, blend_p, kk)
+                                            if m.sum() >= 10 else None)
+            row["p_at_k"] = precision_at_k(y_p, blend_p, k) if m.sum() >= 10 else None
+            row["ndcg_at_k"] = ndcg_at_k(y_p, blend_p, k) if m.sum() >= 10 else None
+            row["base_neg_rate"] = float(1.0 - y_p.mean()) if m.sum() else None
+            out.append(row)
+    return out
+
+
+def fusion_sweep_report(rows, tcfg, y_bin, times, w, k=10):
+    """在多个时间切点上扫融合参数，返回 {训练段比例: 结果行列表}。
+
+    多切点是为了防"在单个留出集上选参"的过拟合：只有多个切点同时更优的参数
+    才值得写进配置（这与项目里"三个时间切点实测"的既有做法一致）。
+    切点由 two_tower.sweep_cuts 控制，如 [0.8, 0.9] 表示训练段占 80% 与 90%。
+    """
+    cuts = (tcfg.get("two_tower") or {}).get("sweep_cuts") or [0.8]
+    out = {}
+    for frac in cuts:
+        frac = float(frac)
+        ctx = _temporal_towers(rows, tcfg, y_bin, times, w, eval_frac=1.0 - frac)
+        if ctx is None:
+            continue
+        out[f"{frac:.0%}"] = sweep_fusion(rows, ctx["ev_idx"], y_bin,
+                                          ctx["q_ev"], ctx["t_ev"], k)
+    return out
+
+
+def print_fusion_sweep(rows, tcfg, y_bin, times, w, k=10):
+    """打印融合参数扫描表（目标：压低候选池 top-k 负样本率）。"""
+    report = fusion_sweep_report(rows, tcfg, y_bin, times, w, k)
+    if not report:
+        return
+    two = tcfg.get("two_tower") or {}
+    cur_b = float(two.get("taste_weight", 0.5))
+    cur_cap = float(two.get("logit_cap", 0.0) or 0.0)
+    print("\n===== 融合参数扫描（不重训两塔，只重算融合层）=====")
+    print("  口径：候选池子集（排除回溯负样本与自己逛到再收藏的作品），")
+    print("        即\"推给你 → 你收藏/点开/跳过/👎\"的真实分布。")
+    print("  选参目标：top-k 负样本率越低越好；k=10 只有 10 个样本，看多个 k 是否同向。")
+    print("  AUC 只作参考——它衡量整条榜单，不衡量你实际只看得到的前几名。")
+    for cut, items in report.items():
+        base = next((r["base_neg_rate"] for r in items
+                     if r.get("base_neg_rate") is not None), None)
+        base_s = f"{base:.0%}" if base is not None else "—"
+        print(f"\n  ── 训练段 {cut}（候选池 {items[0]['n_pool']} 部，"
+              f"基线负样本率 {base_s}）──")
+        print(f"  {'taste_weight':>12} {'logit_cap':>10} {'top10':>7} {'top20':>7} "
+              f"{'top50':>7} {'NDCG@10':>8} {'AUC':>6}")
+        for r in items:
+            cap_s = "off" if not r["logit_cap"] else f"{r['logit_cap']:.1f}"
+            cells = []
+            for kk in (10, 20, 50):
+                v = r.get(f"neg_rate_at_{kk}")
+                cells.append(f"{v:.0%}" if v is not None else "—")
+            cells_s = "".join(f"{c:>7}" for c in cells)
+            tag = ""
+            if abs(r["taste_weight"] - cur_b) < 1e-9 and abs(r["logit_cap"] - cur_cap) < 1e-9:
+                tag += " ←当前"
+            print(f"  {r['taste_weight']:>12.1f} {cap_s:>10} {cells_s} "
+                  f"{r['ndcg_at_k']:>8.3f} {r['auc']:>6.3f}{tag}")
+
+    # 多切点平均：只在**所有切点同向**时才值得改配置，避免在单个留出集上过拟合
+    agg = {}
+    for items in report.values():
+        for r in items:
+            key = (r["taste_weight"], r["logit_cap"])
+            agg.setdefault(key, []).append(r)
+    if len(agg) and len(report) > 1:
+        print(f"\n  ── {len(report)} 个切点平均（推荐按这张表选参）──")
+        print(f"  {'taste_weight':>12} {'logit_cap':>10} {'top10':>7} {'top20':>7} "
+              f"{'top50':>7} {'AUC':>6}")
+        lines = []
+        for (b, cap), rs in agg.items():
+            n = len(rs)
+            def avg(key):
+                vals = [r[key] for r in rs if r.get(key) is not None]
+                return sum(vals) / len(vals) if vals else None
+            a10, a20, a50 = avg("neg_rate_at_10"), avg("neg_rate_at_20"), avg("neg_rate_at_50")
+            lines.append((a10 if a10 is not None else 9, b, cap, a10, a20, a50, avg("auc"), n))
+        lines.sort()
+        for _, b, cap, a10, a20, a50, auc, n in lines:
+            cap_s = "off" if not cap else f"{cap:.1f}"
+            fmt = lambda v: f"{v:.0%}" if v is not None else "—"
+            tag = ""
+            if abs(b - cur_b) < 1e-9 and abs(cap - cur_cap) < 1e-9:
+                tag = " ←当前"
+            print(f"  {b:>12.1f} {cap_s:>10} {fmt(a10):>7} {fmt(a20):>7} "
+                  f"{fmt(a50):>7} {auc:>6.3f}{tag}")
+
+
+def temporal_eval_two_tower(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10):
+    """时间切分评估两塔：质量塔 / 口味塔 / 融合 / 固定融合 的 AUC 与顶部指标。
+
+    两塔 OOF 用同一套折划分；top_authors / series_likes 只从训练段算。
+    """
+    from sklearn.metrics import roc_auc_score
+
+    ctx = _temporal_towers(rows, tcfg, y_bin, times, w, eval_frac)
+    if ctx is None:
+        return None
+    tr_idx, ev_idx, X = ctx["tr_idx"], ctx["ev_idx"], ctx["X"]
+    q_ev, t_ev = ctx["q_ev"], ctx["t_ev"]
 
     y_tr, w_tr = y_bin[tr_idx], w[tr_idx]
     X_tr = X.iloc[tr_idx]
     n_splits = min(int(tcfg["cv_folds"]),
                    int((y_tr == 1).sum()), int((y_tr == 0).sum()))
     if n_splits >= 2:
-        p_q = _oof_tower_probs(quality, X_tr, y_tr, w_tr, n_splits)
-        p_t = _oof_tower_probs(taste, X_tr, y_tr, w_tr, n_splits)
+        p_q = _oof_tower_probs(ctx["quality"], X_tr, y_tr, w_tr, n_splits)
+        p_t = _oof_tower_probs(ctx["taste"], X_tr, y_tr, w_tr, n_splits)
         a, b, c, mode, comb_oof_auc = _fit_combiner(p_q, p_t, y_tr, w_tr, tcfg)
     else:
         a, b, c, mode, comb_oof_auc = 1.0, 1.0, 0.0, "fixed", None
 
-    # 用全训练段重训两塔，在留出段评估
-    q = clone(quality)
-    q.fit(X.iloc[tr_idx], y_tr, clf__sample_weight=w_tr)
-    t = clone(taste)
-    t.fit(X.iloc[tr_idx], y_tr, clf__sample_weight=w_tr)
-    q_ev = q.predict_proba(X.iloc[ev_idx])[:, 1]
-    t_ev = t.predict_proba(X.iloc[ev_idx])[:, 1]
+    two = tcfg.get("two_tower") or {}
+    cap = float(two.get("logit_cap", 0.0) or 0.0)
     lq_ev, lt_ev = _logit(q_ev), _logit(t_ev)
-    blend_ev = _sigmoid(_combine_logits(lq_ev, lt_ev, a, b, c))
+    blend_ev = _sigmoid(_combine_logits(lq_ev, lt_ev, a, b, c, cap))
     # 参照组：等权（a=b=1）融合。它不是默认值，但能直观看出 taste_weight 调低
     # 到底带来了多少增益（b 由 two_tower.taste_weight 决定）
-    equal_ev = _sigmoid(_combine_logits(lq_ev, lt_ev, 1.0, 1.0, 0.0))
+    equal_ev = _sigmoid(_combine_logits(lq_ev, lt_ev, 1.0, 1.0, 0.0, cap))
 
+    y_ev = y_bin[ev_idx]
+    y_raw_ev = np.array([rows[i].get("label") for i in ev_idx])
+    p = _pool_mask(rows, ev_idx)
     cutoff = datetime.fromtimestamp(times[ev_idx[0]])
     return {
-        "quality_auc": float(roc_auc_score(y_bin[ev_idx], q_ev)),
-        "taste_auc": float(roc_auc_score(y_bin[ev_idx], t_ev)),
-        "blend_auc": float(roc_auc_score(y_bin[ev_idx], blend_ev)),
-        "blend_equal_auc": float(roc_auc_score(y_bin[ev_idx], equal_ev)),
+        "quality_auc": float(roc_auc_score(y_ev, q_ev)),
+        "taste_auc": float(roc_auc_score(y_ev, t_ev)),
+        "blend_auc": float(roc_auc_score(y_ev, blend_ev)),
+        "blend_equal_auc": float(roc_auc_score(y_ev, equal_ev)),
         "auc_exposure": _exposure_auc(rows, ev_idx, y_bin, blend_ev),
         "combiner": {"a": a, "b": b, "c": c, "mode": mode, "oof_auc": comb_oof_auc},
-        "p_at_k": precision_at_k(y_bin[ev_idx], blend_ev, k),
-        "ndcg_at_k": ndcg_at_k(y_bin[ev_idx], blend_ev, k),
+        "p_at_k": precision_at_k(y_ev, blend_ev, k),
+        "ndcg_at_k": ndcg_at_k(y_ev, blend_ev, k),
+        # 顶部指标：全留出集 / 候选池口径（主口径，见 _pool_mask）
+        "topk": _topk_block(y_ev, blend_ev, k, y_raw_ev),
+        "topk_pool": (_topk_block(y_ev[p], np.asarray(blend_ev)[p], k, y_raw_ev[p])
+                      if p.sum() >= 10 else None),
         "cutoff": cutoff.strftime("%Y-%m-%d"),
         "n_eval": int(len(ev_idx)),
-        "n_pos_eval": int(y_bin[ev_idx].sum()),
+        "n_pos_eval": int(y_ev.sum()),
     }
 
 
@@ -292,7 +557,8 @@ def fit_two_tower(rows, tcfg, y_bin, w, top_authors, series_likes, author_likes=
         a, b, c, mode = 1.0, 1.0, 0.0, "fixed"
     quality.fit(X, y_bin, clf__sample_weight=w)
     taste.fit(X, y_bin, clf__sample_weight=w)
-    return features.TwoTowerScorer(quality, taste, a, b, c, mode)
+    cap = float((tcfg.get("two_tower") or {}).get("logit_cap", 0.0) or 0.0)
+    return features.TwoTowerScorer(quality, taste, a, b, c, mode, logit_cap=cap)
 
 
 def main(cfg=None, db_path=None, model_path=None):
@@ -372,6 +638,11 @@ def main(cfg=None, db_path=None, model_path=None):
         if te_tt.get("auc_exposure") is not None:
             print(f"[评估·时间切分·两塔] 留出集里排除「关注旧作回溯」负样本后的 AUC "
                   f"{te_tt['auc_exposure']:.3f}  ← 更接近'给推荐流新作重排'的真实任务")
+        for label, blk in (("留出集", te_tt.get("topk")),
+                           ("候选池口径", te_tt.get("topk_pool"))):
+            line = _fmt_topk(blk, label, 10)
+            if line:
+                print(f"[评估·顶部] {line}")
         baseline_ge_full = te_tt["quality_auc"] >= te_tt["blend_auc"]
     elif te:
         print(f"[评估·时间切分] 训练截至 {te['cutoff']}，留出集 {te['n_eval']} 部"
@@ -379,6 +650,11 @@ def main(cfg=None, db_path=None, model_path=None):
         p10s = f"{te['p_at_k']:.0%}" if te["p_at_k"] is not None else "—"
         ndcgs = f"{te['ndcg_at_k']:.3f}" if te["ndcg_at_k"] is not None else "—"
         print(f"[评估·时间切分] 全特征：AUC {te['auc']:.3f} ｜ P@10 {p10s} ｜ NDCG@10 {ndcgs}")
+        for label, blk in (("留出集", te.get("topk")),
+                           ("候选池口径", te.get("topk_pool"))):
+            line = _fmt_topk(blk, label, 10)
+            if line:
+                print(f"[评估·顶部] {line}")
         if te.get("auc_exposure") is not None:
             print(f"[评估·时间切分] 排除「关注旧作回溯」负样本后的 AUC "
                   f"{te['auc_exposure']:.3f}  ← 更接近'给推荐流新作重排'的真实任务")
@@ -388,6 +664,13 @@ def main(cfg=None, db_path=None, model_path=None):
         baseline_ge_full = bool(te_base and te_base["auc"] >= te["auc"])
     else:
         print("[评估·时间切分] 时间分布无法切出含两类样本的留出集，已跳过")
+
+    # ---- 融合参数扫描：用顶部指标（而非 AUC）挑 taste_weight / logit_cap ----
+    if is_two_tower and bool((tcfg.get("two_tower") or {}).get("sweep", True)):
+        try:
+            print_fusion_sweep(rows, tcfg, y_bin, times, w)
+        except Exception as e:      # 扫描只是辅助决策，绝不能因此中断训练
+            print(f"[提示] 融合参数扫描失败（已跳过）：{e}")
 
     # 两塔：只有融合确实优于质量塔才保存两塔，否则自动回退单模型（避免"复杂但无增益"）
     saved_two_tower = False
@@ -534,6 +817,9 @@ def main(cfg=None, db_path=None, model_path=None):
             "blend_auc": te_tt["blend_auc"],
             "blend_equal_auc": te_tt["blend_equal_auc"],
             "taste_weight": float((tcfg.get("two_tower") or {}).get("taste_weight", 0.5)),
+            "logit_cap": float((tcfg.get("two_tower") or {}).get("logit_cap", 0.0) or 0.0),
+            "topk": te_tt.get("topk"),
+            "topk_pool": te_tt.get("topk_pool"),
             "auc_exposure": te_tt.get("auc_exposure"),
             "taste_gain": te_tt["blend_auc"] - te_tt["quality_auc"],
             "combiner": te_tt["combiner"],
@@ -549,6 +835,8 @@ def main(cfg=None, db_path=None, model_path=None):
             "temporal_auc": te["auc"] if te else None,
             "temporal_p_at_10": te["p_at_k"] if te else None,
             "temporal_ndcg_at_10": te["ndcg_at_k"] if te else None,
+            "topk": te.get("topk") if te else None,
+            "topk_pool": te.get("topk_pool") if te else None,
             "baseline_auc": te_base["auc"] if te_base else None,
             "auc_exposure": te.get("auc_exposure") if te else None,
             "baseline_ge_full": baseline_ge_full,

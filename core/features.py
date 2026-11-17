@@ -592,15 +592,25 @@ class PipelineScorer:
 class TwoTowerScorer:
     """质量塔 + 口味塔在 logit 空间线性融合。
 
-    p_final = sigmoid(a*logit(p_quality) + b*logit(p_taste) + c)
+    p_final = sigmoid(a·clip(logit(p_quality)) + b·clip(logit(p_taste)) + c)
+
+    logit_cap > 0 时把**两塔各自的 logit 截断在上限**（边际收益递减）。
+    本机实测：质量塔 logit 全为负（max +0.87），截断它没有作用；真正过置信的是
+    口味塔——标准差 2.0、最高 +6.6（p=0.999），而它只是标签 TF-IDF 的线性模型，
+    标签越多系数越累加，分数就越极端。不截断时榜首会被"标签堆满的作品"垄断，
+    而那批作品的极端分数与真实收藏行为是反相关的。
+    2.0 ≈ p 0.88，是 5 个时间切点上 top-10/20/50 负样本率同时最优的取值。
+    0 = 不截断（旧行为，也是旧模型反序列化后的默认值）。
     暴露 taste_pipeline/quality_pipeline 供口味画像提取。
     """
 
-    def __init__(self, quality_pipeline, taste_pipeline, a, b, c, mode="lr"):
+    def __init__(self, quality_pipeline, taste_pipeline, a, b, c, mode="lr",
+                 logit_cap=0.0):
         self.quality_pipeline = quality_pipeline
         self.taste_pipeline = taste_pipeline
         self.a, self.b, self.c = float(a), float(b), float(c)
         self.mode = mode
+        self.logit_cap = float(logit_cap or 0.0)
 
     @staticmethod
     def _logit(p):
@@ -608,10 +618,14 @@ class TwoTowerScorer:
         return np.log(p / (1.0 - p))
 
     def predict_proba(self, X):
-        z = (self.a * self._logit(self.quality_pipeline.predict_proba(X)[:, 1])
-             + self.b * self._logit(self.taste_pipeline.predict_proba(X)[:, 1])
-             + self.c)
-        return 1.0 / (1.0 + np.exp(-z))
+        lq = self._logit(self.quality_pipeline.predict_proba(X)[:, 1])
+        lt = self._logit(self.taste_pipeline.predict_proba(X)[:, 1])
+        # getattr：旧 joblib 里的实例没有这个属性，缺省按"不截断"处理
+        cap = float(getattr(self, "logit_cap", 0.0) or 0.0)
+        if cap > 0:
+            lq = np.minimum(lq, cap)
+            lt = np.minimum(lt, cap)
+        return 1.0 / (1.0 + np.exp(-(self.a * lq + self.b * lt + self.c)))
 
 
 def score_records(model, records, top_authors=None, series_likes=None, author_likes=None,

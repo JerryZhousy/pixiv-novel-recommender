@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FileProvider 的可见范围：只开放下载 APK 用的 cache/apk/。
+     不写 <root-path>、不写 <external-path>——安装器只需要这一个目录，
+     范围越小越安全（content:// URI 一旦漏出去也只能读到这个目录）。 -->
+<paths>
+    <cache-path name="apk" path="apk/" />
+</paths>
