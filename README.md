@@ -915,6 +915,11 @@ Linux / macOS（crontab -e）：
 
 ```
 pixiv-novel-recommender/
+├── .agents/skills/    # AI Agent 专属技能库（Antigravity / 全流程运维 runbooks）
+│   ├── pixiv-auth/    # 凭据获取、OAuth 引导与登录失效排查
+│   ├── pixiv-daily/   # 采集、训练、调权、报告日常流程与状态检查脚本
+│   ├── pixiv-dev/     # 开发规范、通道扩充、标签语义维护与冒烟测试
+│   └── pixiv-tuning/  # 模型指标诊断（两塔/AUC/捷径）与调参决策树
 ├── config.yaml        # 配置（含凭据，已在 .gitignore 中）
 ├── get_token.py       # 获取 refresh_token 的辅助脚本
 ├── collect_data.py    # 采集样本入库（收藏 + 候选通道 + 负样本通道）
@@ -948,6 +953,15 @@ pixiv-novel-recommender/
                        # blocked_tags.yaml（报告页「🏷」按钮点选的补充屏蔽标签）
                        # skipped_lang.json（抓取过滤（语言/字数）跳过的作品明细，供人工复核误判）
 ```
+
+## AI Agent 专属技能（Skills）
+
+本项目在 [`.agents/skills/`](.agents/skills) 目录下内嵌了面向 AI 助手（如 Antigravity）的专属技能包与运维指导：
+
+- [pixiv-auth](.agents/skills/pixiv-auth/SKILL.md)：Pixiv 凭据获取、OAuth 流程引导与登录失效排查
+- [pixiv-daily](.agents/skills/pixiv-daily/SKILL.md)：日常采集、训练、调权与报告生成标准作业流程（含状态自检脚本 `status.py`）
+- [pixiv-dev](.agents/skills/pixiv-dev/SKILL.md)：架构规范、通道扩展、标签语义维护与冒烟测试规范
+- [pixiv-tuning](.agents/skills/pixiv-tuning/SKILL.md)：两塔模型评估指标解读、时间切分 AUC 诊断与特征调优决策树
 
 ## 合规与隐私
 
