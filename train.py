@@ -452,8 +452,10 @@ def print_fusion_sweep(rows, tcfg, y_bin, times, w, k=10):
             tag = ""
             if abs(r["taste_weight"] - cur_b) < 1e-9 and abs(r["logit_cap"] - cur_cap) < 1e-9:
                 tag += " ←当前"
+            ndcg_s = f"{r['ndcg_at_k']:>8.3f}" if r.get("ndcg_at_k") is not None else f"{'—':>8}"
+            auc_s = f"{r['auc']:>6.3f}" if r.get("auc") is not None else f"{'—':>6}"
             print(f"  {r['taste_weight']:>12.1f} {cap_s:>10} {cells_s} "
-                  f"{r['ndcg_at_k']:>8.3f} {r['auc']:>6.3f}{tag}")
+                  f"{ndcg_s} {auc_s}{tag}")
 
     # 多切点平均：只在**所有切点同向**时才值得改配置，避免在单个留出集上过拟合
     agg = {}
@@ -477,11 +479,12 @@ def print_fusion_sweep(rows, tcfg, y_bin, times, w, k=10):
         for _, b, cap, a10, a20, a50, auc, n in lines:
             cap_s = "off" if not cap else f"{cap:.1f}"
             fmt = lambda v: f"{v:.0%}" if v is not None else "—"
+            auc_s = f"{auc:>6.3f}" if auc is not None else f"{'—':>6}"
             tag = ""
             if abs(b - cur_b) < 1e-9 and abs(cap - cur_cap) < 1e-9:
                 tag = " ←当前"
             print(f"  {b:>12.1f} {cap_s:>10} {fmt(a10):>7} {fmt(a20):>7} "
-                  f"{fmt(a50):>7} {auc:>6.3f}{tag}")
+                  f"{fmt(a50):>7} {auc_s}{tag}")
 
 
 def temporal_eval_two_tower(rows, tcfg, y_bin, times, w, eval_frac=0.2, k=10):

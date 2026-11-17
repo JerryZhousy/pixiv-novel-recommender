@@ -1282,12 +1282,14 @@ def main():
             slept = []
             gate = threading.Event()
             orig_sleep_after = srv._sleep_after
+            orig_sleep_avail = srv.sleep.available
 
             def _fake_sleep_after(delay):
                 slept.append(delay)
                 gate.set()
 
             srv._sleep_after = _fake_sleep_after
+            srv.sleep.available = lambda: True
             try:
                 resp_sleep = json.loads(_post("/api/sleep",
                                               {"password": password, "delay": 2}))
@@ -1300,8 +1302,16 @@ def main():
                 assert gate.wait(2), "第二次 sleep 未调度"
                 assert slept == [2.0, srv._SLEEP_MAX_DELAY], \
                     f"delay 应被夹到 0–{srv._SLEEP_MAX_DELAY} 秒: {slept}"
+                # 不支持的系统应返回 501
+                srv.sleep.available = lambda: False
+                try:
+                    _post("/api/sleep", {"password": password, "delay": 1})
+                    assert False, "不支持的系统 /api/sleep 应返回 501"
+                except urllib.error.HTTPError as e:
+                    assert e.code == 501, f"不支持睡眠时应 501: {e.code}"
             finally:
                 srv._sleep_after = orig_sleep_after
+                srv.sleep.available = orig_sleep_avail
             print(f"{PASS_MARK} 睡眠接口：需登录；delay 夹到 0–{srv._SLEEP_MAX_DELAY:g} 秒；"
                   f"真睡眠调用被桩替换")
 
@@ -3108,16 +3118,144 @@ def main():
         assert 51006 not in left, "未标注的日文候选应被 v9 清理"
         assert 51007 in left, "有点击证据的非中文行不能删"
         assert 51008 in left, "中文候选不能被误删"
-        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 9, "user_version 未升到 9"
+        # v10：补 impressions.channel 并从存量 label_source 回填候选通道
+        imp_cols = {row["name"] for row in lc2.execute("PRAGMA table_info(impressions)")}
+        assert "channel" in imp_cols, f"迁移 v10 未补 impressions.channel: {imp_cols}"
+        imp_chs = {r["novel_id"]: r["channel"] for r in
+                   lc2.execute("SELECT novel_id, channel FROM impressions")}
+        assert imp_chs[51002] == "recommended_recent" and imp_chs[51005] == "new_recent", \
+            f"迁移 v10 未从存量 label_source 回填曝光通道: {imp_chs}"
+        assert lc2.execute("PRAGMA user_version").fetchone()[0] == 10, "user_version 未升到 10"
         lc2.close()
-        print(f"{PASS_MARK} run_id 与 v6/v7/v9 迁移：撤销无点击证据的历史负例、"
-              f"清理未标注的非中文候选")
+        print(f"{PASS_MARK} run_id 与 v6/v7/v9/v10 迁移：撤销无点击证据的历史负例、"
+              f"清理未标注的非中文候选、回填曝光通道")
 
         # ---- 4. 去重：同一批 feed 再跑一次应零新增 ----
         stats2 = recommend.main(cfg, db_path=db_path, model_path=model_path,
                                 feed=feed, open_browser=False)
         assert stats2["new"] == 0, f"去重失败，第二次仍评了 {stats2['new']} 部"
         print(f"{PASS_MARK} 去重：重复运行新评分 0 部")
+
+        # ---- 5. 曝光通道溯源 + 来源配额多臂老虎机（§4.4）+ 分来源 Logit 校准（§4.3）----
+        conn_b = db.connect(tmp / "bandit_cal.db")
+        # 5.1 通道溯源：作品展示后即便被 👍/👎/老化改写了 novels.label_source，
+        # impressions.channel 仍保留最初的候选通道
+        db.upsert_novel(conn_b, fake_novel(70001, ["奇幻"], 101),
+                        label=None, label_source="peer_recent")
+        db.upsert_novel(conn_b, fake_novel(70002, ["奇幻"], 102),
+                        label=None, label_source="peer_recent")
+        db.upsert_novel(conn_b, fake_novel(70003, ["奇幻"], 103),
+                        label=None, label_source="subscription")
+        conn_b.commit()
+        db.record_shown(conn_b, [70001, 70002, 70003])
+        # 70001 点了 👍（label_source 变成 explicit_like）
+        db.record_feedback(conn_b, 70001, "like")
+        # 70002 点开链接读过，但觉得是雷回来点了 👎（不应算进正向 hits！）
+        db.record_click(conn_b, 70002)
+        db.record_feedback(conn_b, 70002, "dislike")
+        # 70003 点开链接读过，随后老化成 clicked_unbookmarked
+        db.record_click(conn_b, 70003)
+        conn_b.execute("UPDATE novels SET label=0, label_source='clicked_unbookmarked' "
+                       "WHERE novel_id=70003")
+        conn_b.commit()
+        ch_st = db.channel_engagement_stats(conn_b)
+        assert ch_st["peer_recent"]["shown"] == 2, f"peer_recent 曝光统计错误: {ch_st['peer_recent']}"
+        assert ch_st["peer_recent"]["likes"] == 1 and ch_st["peer_recent"]["dislikes"] == 1, \
+            f"peer_recent 显式反馈归因丢失: {ch_st['peer_recent']}"
+        assert ch_st["peer_recent"]["hits"] == 1, \
+            f"点开后点 👎 的作品不应计入正向 hits: {ch_st['peer_recent']}"
+        assert ch_st["subscription"]["shown"] == 1 and ch_st["subscription"]["clicks"] == 1 \
+            and ch_st["subscription"]["hits"] == 1, \
+            f"老化成 clicked_unbookmarked 后仍应归因回 subscription: {ch_st['subscription']}"
+        print(f"{PASS_MARK} 曝光通道溯源：打分/老化覆盖 label_source 后仍精确归因原候选通道")
+
+        # 5.2 来源配额多臂老虎机（compute_bandit_quotas）：
+        #   - 池中有候选但 0 点击的通道仍拿 min_quota 探索席位（不被饿死）
+        #   - 高命中率通道分到的席位严格高于低命中率通道
+        #   - respect_manual_floor=True 时尊重手写保底下限
+        b_pool = (
+            [{"novel_id": 71000 + i, "label_source": "peer_recent", "score": 0.5} for i in range(15)]
+            + [{"novel_id": 72000 + i, "label_source": "subscription", "score": 0.5} for i in range(15)]
+            + [{"novel_id": 73000 + i, "label_source": "author_recent", "score": 0.5} for i in range(15)]
+        )
+        b_stats = {
+            "peer_recent": {"shown": 40, "clicks": 12, "hits": 16},     # 40% 命中率（高）
+            "subscription": {"shown": 40, "clicks": 2, "hits": 2},      # 5% 命中率（低）
+            "author_recent": {"shown": 0, "clicks": 0, "hits": 0},      # 冷启动 0 曝光
+        }
+        q_mean = recommend.compute_bandit_quotas(
+            b_pool, b_stats, top_n=50,
+            bandit_cfg={"enabled": True, "mode": "posterior_mean", "budget_ratio": 0.30,
+                        "min_quota": 2, "respect_manual_floor": False},
+            manual_quotas={"subscription": 8},
+        )
+        assert q_mean["author_recent"] >= 2, f"冷启动通道应至少拿到探索保底席位: {q_mean}"
+        assert q_mean["peer_recent"] > q_mean["subscription"], \
+            f"高命中率通道应分到更多席位: {q_mean}"
+        assert sum(q_mean.values()) == 15, f"总席位应等于 top_n * budget_ratio (15): {q_mean}"
+        # 开启 respect_manual_floor 时，subscription 保底不低于手写的 8
+        q_floor = recommend.compute_bandit_quotas(
+            b_pool, b_stats, top_n=50,
+            bandit_cfg={"enabled": True, "mode": "posterior_mean", "budget_ratio": 0.30,
+                        "min_quota": 2, "respect_manual_floor": True},
+            manual_quotas={"subscription": 8},
+        )
+        assert q_floor["subscription"] >= 8, f"手写保底下限未生效: {q_floor}"
+        # Thompson 采样模式：固定随机种子可复现，且同样遵守探索下限
+        q_ts1 = recommend.compute_bandit_quotas(
+            b_pool, b_stats, top_n=50,
+            bandit_cfg={"enabled": True, "mode": "thompson", "budget_ratio": 0.30,
+                        "min_quota": 1, "seed": 42, "respect_manual_floor": False},
+        )
+        q_ts2 = recommend.compute_bandit_quotas(
+            b_pool, b_stats, top_n=50,
+            bandit_cfg={"enabled": True, "mode": "thompson", "budget_ratio": 0.30,
+                        "min_quota": 1, "seed": 42, "respect_manual_floor": False},
+        )
+        assert q_ts1 == q_ts2 and all(v >= 1 for v in q_ts1.values()), \
+            f"Thompson 采样应遵守探索下限且固定种子可复现: {q_ts1}"
+        print(f"{PASS_MARK} 来源配额多臂老虎机：Beta 后验分配 + 冷启动探索下限 + 手写保底兼容")
+
+        # 5.3 分来源 Logit 校准（compute_channel_logit_biases & apply_channel_calibration）：
+        #   - 未满门槛（<300 曝光 或 <15 点击）强制 b_c = 0.0，绝不乱动分数
+        #   - 达标后高于全局 CTR 的通道加分、低于全局 CTR 的通道减分，且受 max_abs_bias 截断
+        cal_sparse = {
+            "recommended_recent": {"shown": 821, "clicks": 3, "hits": 3},   # 曝光够但点击 <15
+            "peer_recent": {"shown": 27, "clicks": 0, "hits": 0},           # 曝光点击都不够
+            "follow_recent": {"shown": 120, "clicks": 20, "hits": 20},      # 点击够但曝光 <300
+        }
+        biases_zero = recommend.compute_channel_logit_biases(
+            cal_sparse, {"enabled": True, "min_impressions": 300, "min_clicks": 15}
+        )
+        assert all(v == 0.0 for v in biases_zero.values()), \
+            f"未满门槛（≥300 曝光且 ≥15 点击）的通道偏置必须强制为 0: {biases_zero}"
+
+        cal_mature = {
+            "recommended_recent": {"shown": 1000, "clicks": 20, "hits": 20},  # CTR 2.0%（低）
+            "peer_recent": {"shown": 400, "clicks": 40, "hits": 40},          # CTR 10.0%（高）
+            "subscription": {"shown": 100, "clicks": 5, "hits": 5},           # 未达门槛 → 0.0
+        }
+        biases_mat = recommend.compute_channel_logit_biases(
+            cal_mature,
+            {"enabled": True, "prior_strength": 100.0, "min_impressions": 300,
+             "min_clicks": 15, "max_abs_bias": 0.8},
+        )
+        assert biases_mat["subscription"] == 0.0, "未达门槛的通道应保持 0 偏置"
+        assert biases_mat["peer_recent"] > 0.0 and biases_mat["recommended_recent"] < 0.0, \
+            f"高 CTR 通道应获正偏置、低 CTR 通道应获负偏置: {biases_mat}"
+        assert all(abs(v) <= 0.8 + 1e-9 for v in biases_mat.values()), \
+            f"偏置应受 max_abs_bias 截断: {biases_mat}"
+        cal_items = [
+            {"novel_id": 1, "label_source": "peer_recent", "score": 0.5, "score_pct": 50},
+            {"novel_id": 2, "label_source": "subscription", "score": 0.5, "score_pct": 50},
+        ]
+        recommend.apply_channel_calibration(cal_items, biases_mat)
+        assert cal_items[0]["score"] > 0.5 and "channel_bias" in cal_items[0], \
+            f"达标通道的校准偏置未生效: {cal_items[0]}"
+        assert cal_items[1]["score"] == 0.5 and "channel_bias" not in cal_items[1], \
+            f"0 偏置通道的分数不应被改动: {cal_items[1]}"
+        conn_b.close()
+        print(f"{PASS_MARK} 分来源 Logit 校准：未满 300 曝光/15 点击强制 0 偏置，达标后经验贝叶斯校准生效")
 
         conn.close()
         print("\n全部冒烟测试通过 ✔")

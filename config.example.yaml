@@ -233,6 +233,28 @@ recommend:
   source_quota:
     subscription: 8
     # new_recent: 5
+  # 【来源配额多臂老虎机】（见 docs/source-as-weight-20261031.md §4.4）：
+  # 开启后根据各通道历史展示与点击/好评率（Beta(α, β) 后验）动态分配非推荐流通道的名额，
+  # 并为池中有货的通道保留 min_quota 保底探索席位（防冷启动 0 点击通道被压到 0 席）。
+  source_quota_bandit:
+    enabled: false
+    mode: "thompson"          # thompson（Thompson 采样）| posterior_mean（Beta 后验均值）
+    budget_ratio: 0.30        # 拿 top_n 的多少比例分给非推荐流通道（50×0.30=15 席）
+    min_quota: 1              # 探索下限：池中有候选的通道至少保底几席
+    prior_alpha: 1.0
+    prior_beta: 1.0
+    use_hits: true            # true 用 (点击 ∪ 👍/收藏) 计正例；false 仅看点击
+    respect_manual_floor: true  # true 时与上方手写 source_quota 取 max
+  # 【分来源校准（Logit 偏置）】（见 docs/source-as-weight-20261031.md §4.3）：
+  # final_score = sigmoid(logit(model_score) + b_channel)。
+  # 单通道需累计 ≥ min_impressions 曝光且 ≥ min_clicks 点击才激活，否则强制 b_c = 0.0。
+  channel_calibration:
+    enabled: true
+    prior_strength: 100.0
+    min_impressions: 300
+    min_clicks: 15
+    max_abs_bias: 1.0
+    use_hits: false
   # 【来源视图】点报告里的来源 chip，切到该通道自己的榜单（名次/档位按本通道重算）。
   # 每个来源取分数最高的 N 部；池子里不够就有多少显示多少（系列续章常常只有个位数）。
   # 混排 top_n 部不受影响——这些卡默认隐藏，只有点来源 chip 才显示。

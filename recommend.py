@@ -367,6 +367,161 @@ def apply_source_quota(pool, selected, quotas, max_per_author=0):
     return order
 
 
+# 老虎机默认调节的非推荐流通道：推荐流供给最大且质量塔天然占优，不需要保底；
+# 其余 6 个通道要么刚发布没热度（订阅/关注/新作），要么供给少易被淹没（同好/同作者/系列续章）
+_BANDIT_DEFAULT_CHANNELS = (
+    "subscription",
+    "peer_recent",
+    "series_recent",
+    "author_recent",
+    "follow_recent",
+    "new_recent",
+)
+
+
+def compute_channel_logit_biases(stats, cal_cfg=None):
+    """分来源 Logit 校准偏置估计（docs/source-as-weight-20261031.md §4.3）。
+
+    公式：
+        b_c = logit((signal_c + α·p₀) / (shown_c + α)) - logit(p₀)
+    安全门槛：
+        单通道需同时满足 shown_c >= min_impressions（默认 300）且
+        signal_c >= min_clicks（默认 15）才允许 b_c != 0，否则强制返回 0.0。
+        数据不足时绝不凭几条点击移动整个通道的排序。
+    """
+    cal_cfg = cal_cfg or {}
+    if not cal_cfg.get("enabled", True):
+        return {ch: 0.0 for ch in (stats or {})}
+    alpha = max(0.0, float(cal_cfg.get("prior_strength", 100.0) or 0.0))
+    min_imp = max(1, int(cal_cfg.get("min_impressions", 300) or 300))
+    min_clk = max(1, int(cal_cfg.get("min_clicks", 15) or 15))
+    max_bias = max(0.0, float(cal_cfg.get("max_abs_bias", 1.0) or 1.0))
+    sig_key = "hits" if cal_cfg.get("use_hits", False) else "clicks"
+
+    total_shown = sum(int((v or {}).get("shown", 0) or 0) for v in (stats or {}).values())
+    total_sig = sum(int((v or {}).get(sig_key, 0) or 0) for v in (stats or {}).values())
+    if total_shown <= 0 or total_sig <= 0 or total_sig >= total_shown:
+        return {ch: 0.0 for ch in (stats or {})}
+
+    p0 = min(max(total_sig / total_shown, 1e-6), 1.0 - 1e-6)
+    logit_p0 = math.log(p0 / (1.0 - p0))
+    out = {}
+    for ch, st in (stats or {}).items():
+        shown = int((st or {}).get("shown", 0) or 0)
+        sig = min(shown, max(0, int((st or {}).get(sig_key, 0) or 0)))
+        if shown < min_imp or sig < min_clk:
+            out[ch] = 0.0
+            continue
+        p_c = (sig + alpha * p0) / (shown + alpha)
+        p_c = min(max(p_c, 1e-6), 1.0 - 1e-6)
+        b_c = math.log(p_c / (1.0 - p_c)) - logit_p0
+        if max_bias > 0:
+            b_c = min(max(b_c, -max_bias), max_bias)
+        out[ch] = float(b_c)
+    return out
+
+
+def apply_channel_calibration(items, biases):
+    """把分来源校准偏置叠加到模型分数的 logit 上（b_c=0 时原样保持）。"""
+    if not items or not biases:
+        return items
+    for it in items:
+        src = it.get("label_source")
+        b = float(biases.get(src) or 0.0)
+        if abs(b) <= 1e-12:
+            continue
+        p = min(max(float(it["score"]), 1e-6), 1.0 - 1e-6)
+        logit = math.log(p / (1.0 - p)) + b
+        sc = 1.0 / (1.0 + math.exp(-logit))
+        it["score"] = float(sc)
+        it["score_pct"] = int(round(sc * 100))
+        it["channel_bias"] = round(b, 4)
+    return items
+
+
+def compute_bandit_quotas(pool, stats, top_n, bandit_cfg=None, manual_quotas=None):
+    """多臂老虎机动态来源配额（docs/source-as-weight-20261031.md §4.4）。
+
+    不改动单部作品的打分，而是根据各通道历史曝光与点击/好评反馈动态分配保底席位：
+      - 每个通道维护后验 Beta(α₀ + signal_c, β₀ + shown_c - signal_c)
+      - mode="thompson" 时从 Beta 后验采样本轮权重；mode="posterior_mean" 时取后验均值
+      - 任何在候选池里有货的通道至少获得 min_quota 席（防止冷启动 0 点击通道被压到 0 席）
+      - respect_manual_floor=True 时与手写 source_quota 取 max，手写保底依然算数
+    返回 {label_source: 席位数}，可直接传给 apply_source_quota。
+    """
+    import random as _random
+
+    bcfg = bandit_cfg or {}
+    manual = {k: int(v or 0) for k, v in (manual_quotas or {}).items() if int(v or 0) > 0}
+    if not bcfg.get("enabled", False):
+        return manual
+
+    channels = tuple(bcfg.get("channels") or _BANDIT_DEFAULT_CHANNELS)
+    avail = Counter(i.get("label_source") for i in (pool or []) if i.get("label_source"))
+    active = [ch for ch in channels if avail.get(ch, 0) > 0]
+    if not active:
+        return manual
+
+    top_n = max(1, int(top_n or 50))
+    ratio = min(max(float(bcfg.get("budget_ratio", 0.30) or 0.30), 0.0), 0.90)
+    min_q = max(0, int(bcfg.get("min_quota", 1) or 0))
+    a0 = max(1e-3, float(bcfg.get("prior_alpha", 1.0) or 1.0))
+    b0 = max(1e-3, float(bcfg.get("prior_beta", 1.0) or 1.0))
+    mode = str(bcfg.get("mode") or "thompson").strip().lower()
+    sig_key = "hits" if bcfg.get("use_hits", True) else "clicks"
+    rng = _random.Random(bcfg.get("seed"))
+
+    weights = {}
+    for ch in active:
+        st = (stats or {}).get(ch) or {}
+        shown = max(0, int(st.get("shown", 0) or 0))
+        sig = min(shown, max(0, int(st.get(sig_key, 0) or 0)))
+        alpha = a0 + sig
+        beta = b0 + max(0, shown - sig)
+        if mode == "posterior_mean":
+            weights[ch] = alpha / (alpha + beta)
+        else:
+            weights[ch] = rng.betavariate(alpha, beta)
+
+    # 先给每个有候选的通道发探索保底席位，剩余预算按老虎机权重比例分配（最大余数法）
+    quotas = {ch: min(avail[ch], min_q) for ch in active}
+    total_cap = sum(avail[ch] for ch in active)
+    budget = min(total_cap, max(sum(quotas.values()), int(round(top_n * ratio))))
+    rem = max(0, budget - sum(quotas.values()))
+
+    if rem > 0:
+        w_sum = sum(weights.values()) or float(len(active))
+        raw_extra = {
+            ch: rem * (weights[ch] / w_sum)
+            for ch in active
+        }
+        for ch in active:
+            add = min(avail[ch] - quotas[ch], int(math.floor(raw_extra[ch])))
+            quotas[ch] += max(0, add)
+        leftover = budget - sum(quotas.values())
+        # 余数从大到小补齐（相同余数按后验权重降序）
+        order = sorted(
+            active,
+            key=lambda ch: (-(raw_extra[ch] - math.floor(raw_extra[ch])), -weights[ch], ch),
+        )
+        while leftover > 0:
+            progressed = False
+            for ch in order:
+                if leftover <= 0:
+                    break
+                if quotas[ch] < avail[ch]:
+                    quotas[ch] += 1
+                    leftover -= 1
+                    progressed = True
+            if not progressed:
+                break
+
+    if bcfg.get("respect_manual_floor", True):
+        for ch, mq in manual.items():
+            quotas[ch] = max(quotas.get(ch, 0), mq)
+    return {ch: int(q) for ch, q in quotas.items() if int(q) > 0}
+
+
 def _better_count(pool_sorted, score):
     """降序池中分数严格高于 score 的个数（并列不算更优）。
 
@@ -957,7 +1112,18 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
         print(f"[推荐] {len(shown) + len(sub_items) - len(merged)} 部同时出现在多个通道，已去重")
     shown = merged
 
-    pool = [i for i in shown if i["score"] >= float(cfg["recommend"]["min_score"])]
+    dcfg = cfg["recommend"]
+    ch_stats = db.channel_engagement_stats(conn)
+    cal_cfg = dcfg.get("channel_calibration") or {}
+    if cal_cfg.get("enabled", True):
+        ch_biases = compute_channel_logit_biases(ch_stats, cal_cfg)
+        active_biases = {k: v for k, v in ch_biases.items() if abs(v) > 1e-12}
+        if active_biases:
+            apply_channel_calibration(shown, ch_biases)
+            b_str = " ｜ ".join(f"{k} {v:+.2f}" for k, v in sorted(active_biases.items()))
+            print(f"[校准] 分来源 Logit 偏置已生效：{b_str}")
+
+    pool = [i for i in shown if i["score"] >= float(dcfg["min_score"])]
     pool.sort(key=lambda i: -i["score"])
     # 同一系列只留分数最高的一章：报告统一把系列作品指向「第 1 章」，同系列的多个
     # 章节会显示成一模一样的标题（看起来像重复卡片）。放在多样性/探索/配额之前，
@@ -968,7 +1134,6 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
         print(f"[系列] {raw_pool - len(pool)} 部同系列章节已合并"
               f"（每个系列只留分数最高的一章，候选池 {raw_pool} → {len(pool)}）")
 
-    dcfg = cfg["recommend"]
     top_n = int(dcfg.get("top_n", 50))
     # 来源视图：每个来源自己的 top N（默认 50）。从**已归并的候选池**里取，
     # 与下面按分数/多样性/配额选出的 200 部互不影响——混排决定"今天先看哪 200 部"，
@@ -990,8 +1155,14 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
         shown = shown + exploration_items(pool, shown, explore_n)
 
     # 新作品来源保底席位：质量塔对"刚发布、还没有收藏/浏览"的作品有系统性偏差，
-    # 纯按分数混排会让这些通道几乎进不了报告（见 apply_source_quota 的实测数据）
-    quotas = dcfg.get("source_quota") or {}
+    # 纯按分数混排会让这些通道几乎进不了报告（见 apply_source_quota 的实测数据）。
+    # 开启 source_quota_bandit 时按各通道 Beta(α, β) 后验动态分配保底席位。
+    manual_quotas = dcfg.get("source_quota") or {}
+    bandit_cfg = dcfg.get("source_quota_bandit") or {}
+    if bandit_cfg.get("enabled", False):
+        quotas = compute_bandit_quotas(pool, ch_stats, top_n, bandit_cfg, manual_quotas)
+    else:
+        quotas = manual_quotas
     if quotas:
         before = Counter(i.get("label_source") for i in shown)
         shown = apply_source_quota(pool, shown, quotas,
@@ -999,7 +1170,8 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
         after = Counter(i.get("label_source") for i in shown)
         for src, need in quotas.items():
             if int(need or 0) > 0 and after[src] != before[src]:
-                print(f"[配额] {src} 保底 {int(need)} 席："
+                mode_tag = "（Bandit 动态配额）" if bandit_cfg.get("enabled", False) else ""
+                print(f"[配额] {src} 保底 {int(need)} 席{mode_tag}："
                       f"按分数 {before[src]} 部 → 补到 {after[src]} 部")
 
     # 「命中」标签（模型 top-k 正贡献）只给**最终展示**的这几十部算。score_feed /
@@ -1057,10 +1229,16 @@ def main(cfg=None, db_path=None, model_path=None, feed=None, open_browser=None,
     if source_extra:
         enrich_series(conn, None, source_extra, max_lookups=0)
 
-    # 登记"在报告里出现过"（只影响下轮轮换，不算曝光）：曝光 = 你点开链接去读过
+    # 登记"在报告里出现过"（只影响下轮轮换与通道统计，不算插件曝光）：曝光 = 你点开链接去读过
     # 或打过分（见 db._AGING_NEEDS_CLICKED / record_click）——只是展示过不算
+    shown_channels = {
+        i["novel_id"]: i.get("label_source")
+        for i in list(shown) + list(blocked_list)
+        if i.get("label_source")
+    }
     db.record_shown(conn, [i["novel_id"] for i in shown]
-                    + [i["novel_id"] for i in blocked_list])
+                    + [i["novel_id"] for i in blocked_list],
+                    channels=shown_channels)
     conn.close()
 
     meta = model.get("meta", {})

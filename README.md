@@ -771,6 +771,22 @@ recommend:
 可选来源（`label_source` 取值）：`recommended_recent` / `follow_recent` /
 `new_recent` / `author_recent` / `peer_recent` / `series_recent` / `subscription`。
 
+### 🎰 来源配额多臂老虎机与分来源 Logit 校准
+
+如 [`docs/source-as-weight-20261031.md`](docs/source-as-weight-20261031.md) 分析，「把作品来源当特征」会导致标签泄漏且线上类别不相交，而真正站得住的落地方式是 **名额分配（多臂老虎机）** 与 **分来源后验校准**：
+
+1. **曝光通道永久溯源（`impressions.channel`，迁移 v10）**：
+   - 以前你在报告里点 👍/👎（`record_feedback`）或触发老化（`age_impressions`）时，`novels.label_source` 会被覆盖成 `explicit_like` / `clicked_unbookmarked` / `title_skipped`，导致原本是哪个候选通道带来的这部作品被抹掉。
+   - 现在 `db.record_shown` 在作品进入报告时把当时的候选通道固化到 `impressions.channel`（迁移 v10 会自动从存量 `label_source` 与 `peer_picks` 回填历史记录），后续无论怎么打分或老化，通道曝光与点击/好评归因都永不丢失。
+   - 若点开链接读过后回来点了 👎/🚫（`label = -1`），该次点击不会计入通道的正向命中（`hits`），防止标题党通道刷高配额。
+2. **来源配额多臂老虎机（`recommend.source_quota_bandit`）**：
+   - 为每个非推荐流通道维护 $\text{Beta}(\alpha_0 + \text{hits}_c, \beta_0 + \text{shown}_c - \text{hits}_c)$ 后验，每次出报告按 `thompson` 采样（或 `posterior_mean` 后验均值）动态分配 `top_n * budget_ratio` 的保底席位预算。
+   - **冷启动探索下限（`min_quota`）**：任何在候选池里有货的通道至少拿到 `min_quota` 席（默认 1 席），避免 0 点击的新通道被压到 0 席饿死。
+   - `respect_manual_floor: true` 时与手写 `source_quota` 取 `max`，手写保底依然算数。
+3. **分来源 Logit 校准（`recommend.channel_calibration`）**：
+   - 在模型打分后叠加通道级经验贝叶斯偏置：$b_c = \operatorname{logit}\!\left(\frac{\text{clicks}_c + \alpha p_0}{\text{shown}_c + \alpha}\right) - \operatorname{logit}(p_0)$。
+   - **安全启用门槛**：单通道需同时累计 $\ge 300$ 曝光且 $\ge 15$ 点击才允许 $b_c \neq 0$，未达标通道强制 $b_c = 0.0$（攒够曝光后自动生效）。
+
 ## 标签屏蔽功能
 
 在 `config.yaml` 中：

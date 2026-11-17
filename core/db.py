@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS impressions (
     times      INTEGER DEFAULT 1,
     clicked    INTEGER DEFAULT 0,
     clicked_at TEXT,
-    shown_at   TEXT
+    shown_at   TEXT,
+    channel    TEXT
 );
 CREATE TABLE IF NOT EXISTS tag_crawls (
     tag        TEXT PRIMARY KEY,
@@ -140,6 +141,13 @@ def connect(db_path=None):
         # 放进来的非中文候选要清掉，否则「新作采样」前排永远是那批 2010 年代的日文
         _purge_non_chinese_candidates(conn)
         conn.execute("PRAGMA user_version = 9")
+        conn.commit()
+    if version < 10:
+        # 曝光通道溯源：record_feedback / age_impressions 会把 novels.label_source
+        # 改写成 explicit_like / clicked_unbookmarked / title_skipped，导致原本是哪个
+        # 候选通道带来的曝光被抹掉。在 impressions 表固化 channel 列并回填存量数据。
+        _ensure_impression_channel_column(conn)
+        conn.execute("PRAGMA user_version = 10")
         conn.commit()
     return conn
 
@@ -881,23 +889,159 @@ def record_click(conn, novel_id, at=None):
     conn.commit()
 
 
-def record_shown(conn, novel_ids):
-    """登记"在报告里展示过"（只用于轮换，不算曝光）。
+CANDIDATE_CHANNELS = (
+    "recommended_recent",
+    "follow_recent",
+    "author_recent",
+    "peer_recent",
+    "series_recent",
+    "new_recent",
+    "subscription",
+)
+
+_CHANNEL_BY_SOURCE = {
+    "recommended_recent": "recommended_recent",
+    "recommended_unbookmarked": "recommended_recent",
+    "follow_recent": "follow_recent",
+    "follow_unbookmarked": "follow_recent",
+    "follow_bookmark": "follow_recent",
+    "author_recent": "author_recent",
+    "author_unbookmarked": "author_recent",
+    "peer_recent": "peer_recent",
+    "peer_unbookmarked": "peer_recent",
+    "series_recent": "series_recent",
+    "series_unbookmarked": "series_recent",
+    "new_recent": "new_recent",
+    "new_unbookmarked": "new_recent",
+    "subscription": "subscription",
+}
+
+
+def normalize_channel(source):
+    """把候选或老化后的 label_source 归一到 7 个标准候选通道名；非候选通道返回 None。"""
+    if not source:
+        return None
+    return _CHANNEL_BY_SOURCE.get(str(source).strip())
+
+
+def _ensure_impression_channel_column(conn):
+    """迁移 v10：为 impressions 补 channel 列并从存量 novels.label_source / peer_picks 回填。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(impressions)")}
+    if "channel" not in cols:
+        conn.execute("ALTER TABLE impressions ADD COLUMN channel TEXT")
+    rows = conn.execute(
+        """SELECT i.novel_id, n.label_source FROM impressions i
+           LEFT JOIN novels n ON n.novel_id = i.novel_id
+           WHERE i.channel IS NULL"""
+    ).fetchall()
+    updates = []
+    for r in rows:
+        ch = normalize_channel(r["label_source"])
+        if ch:
+            updates.append((ch, int(r["novel_id"])))
+    if updates:
+        conn.executemany("UPDATE impressions SET channel=? WHERE novel_id=?", updates)
+    # 若某条曝光作品已被点过 👍/👎 覆盖了 label_source，但 peer_picks 有记录，则归因回 peer_recent
+    conn.execute(
+        """UPDATE impressions SET channel='peer_recent'
+           WHERE channel IS NULL
+             AND EXISTS (SELECT 1 FROM peer_picks p WHERE p.novel_id = impressions.novel_id)"""
+    )
+
+
+def record_shown(conn, novel_ids, channels=None):
+    """登记"在报告里展示过"（只用于轮换与通道统计，不算插件曝光）。
 
     与 record_impressions（插件上报"看到过"）分开：展示不等于用户看过，
     所以不写 first_seen/times（那会触发 title_skipped 老化），只更新 shown_at。
+    同时把展示时刻作品所属的候选通道写入 impressions.channel（已有值则保留首次来源），
+    防止后续用户点 👍/👎 或触发老化覆盖 novels.label_source 后丢失通道归因。
     """
     ids = _valid_ids(novel_ids)
     if not ids:
         return 0
     now = now_iso()
+    ch_map = {}
+    if isinstance(channels, dict):
+        for k, v in channels.items():
+            try:
+                nid = int(k)
+            except (TypeError, ValueError):
+                continue
+            ch = normalize_channel(v)
+            if ch:
+                ch_map[nid] = ch
+    missing = [nid for nid in ids if nid not in ch_map]
+    for i in range(0, len(missing), 900):
+        chunk = missing[i:i + 900]
+        q = "SELECT novel_id, label_source FROM novels WHERE novel_id IN (%s)" % ",".join("?" * len(chunk))
+        for r in conn.execute(q, chunk):
+            ch = normalize_channel(r["label_source"])
+            if ch:
+                ch_map[int(r["novel_id"])] = ch
     conn.executemany(
-        "INSERT INTO impressions(novel_id, shown_at) VALUES(?,?) "
-        "ON CONFLICT(novel_id) DO UPDATE SET shown_at=excluded.shown_at",
-        [(nid, now) for nid in ids],
+        "INSERT INTO impressions(novel_id, shown_at, channel) VALUES(?,?,?) "
+        "ON CONFLICT(novel_id) DO UPDATE SET shown_at=excluded.shown_at, "
+        "channel=COALESCE(impressions.channel, excluded.channel)",
+        [(nid, now, ch_map.get(nid)) for nid in ids],
     )
     conn.commit()
     return len(ids)
+
+
+def channel_engagement_stats(conn, channels=None):
+    """按候选通道汇总报告展示、点击与显式反馈统计（供多臂老虎机配额与分来源校准使用）。
+
+    通道归因优先级：
+      1. impressions.channel（出报告 record_shown 时固化，不受后续打分/老化覆盖影响）
+      2. normalize_channel(novels.label_source)（兼容历史数据与未调 record_shown 的直接点击）
+      3. peer_picks 表存在记录 → peer_recent
+
+    返回 {channel: {"shown": int, "clicks": int, "likes": int, "dislikes": int,
+                    "hits": int, "ctr": float, "hit_rate": float}}。
+    其中 hits = 点击 ∪ 正向反馈(label=1)，但若用户显式打了负分(label=-1)则即使曾点开
+    链接也不计入正向 hits（点进去发现是雷并回来点 👎 是负反馈，不能奖励该通道）。
+    """
+    target_channels = tuple(channels) if channels else CANDIDATE_CHANNELS
+    out = {
+        ch: {"shown": 0, "clicks": 0, "likes": 0, "dislikes": 0,
+             "hits": 0, "ctr": 0.0, "hit_rate": 0.0}
+        for ch in target_channels
+    }
+    peer_ids = {int(r["novel_id"]) for r in conn.execute("SELECT novel_id FROM peer_picks")}
+    rows = conn.execute(
+        """SELECT i.novel_id, i.shown_at, i.clicked, i.channel AS imp_channel,
+                  n.label, n.label_source
+           FROM impressions i
+           LEFT JOIN novels n ON n.novel_id = i.novel_id
+           WHERE i.shown_at IS NOT NULL OR i.clicked = 1"""
+    ).fetchall()
+    for r in rows:
+        nid = int(r["novel_id"])
+        ch = (normalize_channel(r["imp_channel"])
+              or normalize_channel(r["label_source"])
+              or ("peer_recent" if nid in peer_ids else None))
+        if not ch or ch not in out:
+            continue
+        st = out[ch]
+        st["shown"] += 1
+        clicked = int(r["clicked"] or 0) == 1
+        label = r["label"]
+        if clicked:
+            st["clicks"] += 1
+        if label == 1:
+            st["likes"] += 1
+        elif label == -1:
+            st["dislikes"] += 1
+        # 正向命中：点开读过或显式正向(👍/收藏)，但排除点开后专门回来点 👎/🚫 的负反馈
+        if (clicked or label == 1) and label != -1:
+            st["hits"] += 1
+    for st in out.values():
+        n = st["shown"]
+        if n > 0:
+            st["ctr"] = st["clicks"] / n
+            st["hit_rate"] = st["hits"] / n
+    return out
 
 
 def get_tag_last_crawl(conn, tag):

@@ -208,6 +208,31 @@ DEFAULTS = {
         # 纯按分数混排时 50 部的报告里只能进 2 部。配额给这些来源一个固定席位。
         # 只在"该来源进得太少"时生效；想给别的来源留席位就加 key（见 README 来源表）
         "source_quota": {"subscription": 8},
+        # 来源配额多臂老虎机（docs/source-as-weight-20261031.md §4.4）：
+        # 每个非推荐流通道维护 Beta(α₀ + hits, β₀ + shown - hits) 后验，按 Thompson 采样
+        # 或后验均值动态分配报告席位，并为池中有候选的通道提供 min_quota 探索下限。
+        "source_quota_bandit": {
+            "enabled": False,
+            "mode": "thompson",          # thompson | posterior_mean
+            "budget_ratio": 0.30,        # 拿 top_n 的多少比例分给非推荐流通道（50×0.30=15 席）
+            "min_quota": 1,              # 池中有候选的通道至少保底几席（防冷启动压到 0 席）
+            "prior_alpha": 1.0,
+            "prior_beta": 1.0,
+            "use_hits": True,            # True 用 (点击 ∪ 👍/收藏) 计正例；False 仅看点击
+            "respect_manual_floor": True,
+        },
+        # 分来源校准（docs/source-as-weight-20261031.md §4.3）：
+        # final_score = sigmoid(logit(model_score) + b_channel)，
+        # b_c = logit((clicks_c + α·p₀) / (impressions_c + α)) - logit(p₀)。
+        # 未满 min_impressions 且 min_clicks 门槛的通道强制 b_c = 0.0，攒够曝光自动生效。
+        "channel_calibration": {
+            "enabled": True,
+            "prior_strength": 100.0,
+            "min_impressions": 300,
+            "min_clicks": 15,
+            "max_abs_bias": 1.0,
+            "use_hits": False,
+        },
         # 来源视图：点报告里的来源 chip，切到该通道自己的榜单，各取分数最高的 N 部
         # （只从候选池里取，某通道池子里不够就有多少显示多少）
         "source_view_n": 50,
